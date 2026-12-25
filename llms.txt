@@ -1,16 +1,17 @@
 # LACA (Local Agentic Coding Assistant MCP)
 
-> A single-binary Rust Model Context Protocol (MCP) server that connects Gemini Web (gemini.google.com), ChatGPT Web (chatgpt.com), and local stdio MCP clients directly to your computer using embedded OAuth 2.1, automated Tailscale Funnel (or Cloudflare Tunnel), native Tree-sitter RepoMap, local SKILL.md workflows, and a 13-tool hybrid batch coding harness.
+> A single-binary Rust Model Context Protocol (MCP) server that connects Gemini Web (gemini.google.com), ChatGPT Web (chatgpt.com), Claude Web (claude.ai), and local stdio MCP clients directly to your computer using embedded OAuth 2.1, automated Tailscale Funnel (or Cloudflare Tunnel), native Tree-sitter RepoMap, local SKILL.md workflows, and a 13-tool hybrid batch coding harness.
 
 Repository: https://github.com/RizkySugiharto/laca-mcp
 License: PolyForm Noncommercial License 1.0.0 (personal, educational, research, and noncommercial community use only; commercial use prohibited)
 
 ## Start Here
 
-- [README.md](README.md): Beginner zero-to-working guide (Tailscale setup, install, Gemini Web & ChatGPT Web, FAQ, troubleshooting)
+- [README.md](README.md): Beginner zero-to-working guide (Tailscale setup, install, Gemini Web, ChatGPT Web & Claude Web, FAQ, troubleshooting)
 - [docs/getting-started.md](docs/getting-started.md): Quick installation and 3-step interactive setup wizard
 - [docs/gemini-web-setup.md](docs/gemini-web-setup.md): Connecting Gemini Web via OAuth 2.1 DCR and Developer Mode
 - [docs/chatgpt-web-setup.md](docs/chatgpt-web-setup.md): Connecting ChatGPT Web via OAuth 2.1 DCR and Plugins
+- [docs/claude-web-setup.md](docs/claude-web-setup.md): Connecting Claude Web via OAuth 2.1 DCR and Plugins
 - [docs/tools-reference.md](docs/tools-reference.md): Exact schemas, bounds, and safety annotations for all 13 tools (`Batch`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`, `Monitor`, `RepoMap`, `Skill`, `snip`, `ToolSearch`, `Agent`)
 - [docs/configuration.md](docs/configuration.md): CLI subcommands, `config.toml`, environment variables, and local `stdio` integration
 - [docs/troubleshooting.md](docs/troubleshooting.md): Fixes for Gemini Web `case 1005`/`1178`/`1280`, Tailscale Funnel, and OAuth PIN errors

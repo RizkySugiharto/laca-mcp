@@ -1346,4 +1346,73 @@ async fn chatgpt_web_oauth_dcr_rfc9207_iss_and_extra_redirect_allowlist() {
     let token = tok["access_token"].as_str().unwrap();
     let ping = mcp_call(&client, &base, token, "chatgpt-s1", "ping", json!({})).await;
     assert_eq!(ping["result"], json!({}));
+
+    // 9. DCR + authorize (RFC 9207 iss) + token exchange for Claude Web callbacks
+    let claude_redir = "https://claude.ai/api/mcp/auth_callback";
+    let claude_dcr = client
+        .post(format!("{base}/oauth/register"))
+        .json(&json!({
+            "client_name": "Claude",
+            "redirect_uris": [claude_redir, "https://claude.com/api/mcp/auth_callback"],
+            "token_endpoint_auth_method": "none"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claude_dcr.status(), reqwest::StatusCode::CREATED);
+    let claude_json: Value = claude_dcr.json().await.unwrap();
+    let claude_id = claude_json["client_id"].as_str().unwrap().to_string();
+
+    let claude_auth = client
+        .post(format!("{base}/oauth/authorize"))
+        .form(&[
+            ("action", "approve"),
+            ("pin", &pin),
+            ("client_id", &claude_id),
+            ("redirect_uri", claude_redir),
+            ("state", "st-claude"),
+            ("scope", "mcp"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claude_auth.status(), reqwest::StatusCode::SEE_OTHER);
+    let claude_loc = url::Url::parse(
+        claude_auth
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let claude_q: std::collections::HashMap<_, _> =
+        claude_loc.query_pairs().into_owned().collect();
+    assert_eq!(claude_q.get("state").map(String::as_str), Some("st-claude"));
+    assert_eq!(
+        claude_q.get("iss").map(String::as_str),
+        Some("https://demo-node.example.ts.net")
+    );
+    let claude_code = claude_q.get("code").unwrap().clone();
+
+    let claude_tok: Value = client
+        .post(format!("{base}/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &claude_code),
+            ("redirect_uri", claude_redir),
+            ("client_id", &claude_id),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let claude_token = claude_tok["access_token"].as_str().unwrap();
+    let claude_ping = mcp_call(&client, &base, claude_token, "claude-s1", "ping", json!({})).await;
+    assert_eq!(claude_ping["result"], json!({}));
 }

@@ -1,6 +1,6 @@
 # `laca-mcp` — Zero-Rust-Install Launcher for LACA
 
-Thin Node.js launcher for **[LACA (Local Agentic Coding Assistant MCP)](https://github.com/RizkySugiharto/laca-mcp)** — a single-binary Rust MCP server that connects **Gemini Web** (`gemini.google.com`), **ChatGPT Web** (`chatgpt.com`), and local stdio MCP clients directly to your computer with embedded OAuth 2.1 + 6-digit PIN security, automated Tailscale Funnel or Cloudflare Tunnel, Tree-sitter RepoMap, local `SKILL.md` workflows, and a 13-tool hybrid batch harness.
+Thin Node.js launcher for **[LACA (Local Agentic Coding Assistant MCP)](https://github.com/RizkySugiharto/laca-mcp)** — a single-binary Rust MCP server that connects **Gemini Web** (`gemini.google.com`), **ChatGPT Web** (`chatgpt.com`), **Claude Web** (`claude.ai`), and local stdio MCP clients directly to your computer with embedded OAuth 2.1 + 6-digit PIN security, automated Tailscale Funnel or Cloudflare Tunnel, Tree-sitter RepoMap, local `SKILL.md` workflows, and a 13-tool hybrid batch harness.
 
 ## Quick Start
 

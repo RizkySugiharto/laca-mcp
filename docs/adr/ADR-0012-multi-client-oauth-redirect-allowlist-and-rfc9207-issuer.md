@@ -22,14 +22,14 @@ Three related gaps were identified during inspection:
 
 1. **Multi-client redirect allowlist with strict URL-parsed matching (`src/oauth.rs`)**:
    - Keep Google Account Linking and explicit-port loopback prefixes.
-   - Add exact matches for `https://chatgpt.com/connector_platform_oauth_redirect` and `https://platform.openai.com/apps-manage/oauth`.
+   - Add exact matches for `https://chatgpt.com/connector_platform_oauth_redirect`, `https://platform.openai.com/apps-manage/oauth`, `https://claude.ai/api/mcp/auth_callback`, and `https://claude.com/api/mcp/auth_callback`.
    - Add path-prefix match for `https://chatgpt.com/connector/oauth/` (non-empty callback suffix required).
    - Validate all redirect URIs and `laca-static-client` rule matches by parsing with `url::Url` and rejecting credentials, query strings, fragments, backslashes, encoded slashes/dots (`%2e`, `%2f`, `%5c`), `@`, and `.`/`..` traversal segments.
 2. **Optional `security.extra_oauth_redirect_prefixes` (`src/config.rs`)**:
    - Allow operators to extend the allowlist in `config.toml` without recompiling.
    - Reject wildcards (`*`), bare origins/root paths, credentials, queries, fragments, traversal tokens, and non-HTTPS non-loopback entries.
 3. **Static client backfill without secret rotation (`src/oauth.rs`)**:
-   - Backfill missing default Google and ChatGPT Web redirect entries into `laca-static-client` inside `OAuthStore::load_or_init` while leaving existing `setup_pin`, `client_secret`, and `tokens` untouched.
+   - Backfill missing default Google, ChatGPT Web, and Claude Web redirect entries into `laca-static-client` inside `OAuthStore::load_or_init` while leaving existing `setup_pin`, `client_secret`, and `tokens` untouched.
 4. **RFC 9207 issuer identification (`src/oauth.rs`, `src/mcp/http.rs`)**:
    - Advertise `"authorization_response_iss_parameter_supported": true` in `/.well-known/oauth-authorization-server`.
    - Validate `form.redirect_uri` before both approve and deny redirects on `POST /oauth/authorize`, and append `iss` equal to `request_origin(&state, &headers).trim_end_matches('/')` on both approval and denial responses.
@@ -50,3 +50,5 @@ Three related gaps were identified during inspection:
 ## Live Verification
 
 Verified end-to-end against live ChatGPT Web on 2026-12-25 after rebuilding and restarting `laca` (`authorization_response_iss_parameter_supported: true` and `laca-static-client` backfill confirmed on the running server). The event log recorded clean `oauth.dcr`, `oauth.authorize`, `oauth.token`, `mcp.initialize` (`protocol=2025-11-25`), `mcp.tools/list` (`returned 13 tools`), and successful `Batch` and `snip` tool calls with zero errors. ChatGPT's displayed "OIDC enabled" toggle (driven by `/.well-known/openid-configuration` returning HTTP `200`) did not block registration, consent, token exchange, or tool execution.
+
+On 2026-12-26, the same allowlist rejection was observed on Claude Web (`https://claude.ai/api/mcp/auth_callback`), and both exact Claude Web callback URIs (`claude.ai` and `claude.com`) were added to `ALLOWED_REDIRECT_EXACT` and `STATIC_CLIENT_DEFAULT_REDIRECTS`.

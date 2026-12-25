@@ -10,10 +10,12 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Built-in exact OAuth redirect URIs (ChatGPT Web stable & apps-manage callbacks).
+/// Built-in exact OAuth redirect URIs (ChatGPT Web and Claude Web callbacks).
 const ALLOWED_REDIRECT_EXACT: &[&str] = &[
     "https://chatgpt.com/connector_platform_oauth_redirect",
     "https://platform.openai.com/apps-manage/oauth",
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
 ];
 
 /// Built-in OAuth redirect URL prefixes (Google Account Linking, ChatGPT Web per-connector callbacks, and local loopback).
@@ -37,6 +39,8 @@ const STATIC_CLIENT_DEFAULT_REDIRECTS: &[&str] = &[
     "https://chatgpt.com/connector/oauth/",
     "https://chatgpt.com/connector_platform_oauth_redirect",
     "https://platform.openai.com/apps-manage/oauth",
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
     "http://127.0.0.1:",
 ];
 
@@ -87,7 +91,7 @@ struct OAuthDiskState {
 }
 
 /// Built-in OAuth 2.1 + PKCE (S256) + Dynamic Client Registration (RFC 7591) server
-/// supporting remote MCP clients (Gemini Web, ChatGPT Web) with non-rotating persistent refresh tokens.
+/// supporting remote MCP clients (Gemini Web, ChatGPT Web, Claude Web) with non-rotating persistent refresh tokens.
 pub struct OAuthStore {
     path: PathBuf,
     state: RwLock<OAuthDiskState>,
@@ -825,11 +829,17 @@ mod tests {
         assert!(is_allowed_redirect_uri("https://chatgpt.com/connector/oauth/OL36hdm0vMC7"));
         assert!(is_allowed_redirect_uri("https://chatgpt.com/connector_platform_oauth_redirect"));
         assert!(is_allowed_redirect_uri("https://platform.openai.com/apps-manage/oauth"));
+        assert!(is_allowed_redirect_uri("https://claude.ai/api/mcp/auth_callback"));
+        assert!(is_allowed_redirect_uri("https://claude.com/api/mcp/auth_callback"));
         assert!(is_allowed_redirect_uri("https://oauth-redirect.googleusercontent.com/r/my-proj"));
         assert!(is_allowed_redirect_uri("http://127.0.0.1:4321/callback"));
         assert!(is_allowed_redirect_uri("https://localhost:8443/cb"));
 
         // Rejected unsafe/non-matching URIs
+        assert!(!is_allowed_redirect_uri("https://claude.ai/api/mcp/auth_callback/extra"));
+        assert!(!is_allowed_redirect_uri("https://claude.ai/api/mcp/auth_callback?next=evil"));
+        assert!(!is_allowed_redirect_uri("https://claude.ai.evil.com/api/mcp/auth_callback"));
+        assert!(!is_allowed_redirect_uri("http://claude.ai/api/mcp/auth_callback"));
         assert!(!is_allowed_redirect_uri("https://chatgpt.com/connector/oauth/"));
         assert!(!is_allowed_redirect_uri("https://chatgpt.com/connector_platform_oauth_redirect.evil"));
         assert!(!is_allowed_redirect_uri("https://chatgpt.com/connector_platform_oauth_redirect/extra"));
@@ -920,6 +930,30 @@ mod tests {
                     "https://chatgpt.com/connector_platform_oauth_redirect",
                 )
                 .is_ok()
+        );
+        assert!(
+            store
+                .validate_authorize_request(
+                    "laca-static-client",
+                    "https://claude.ai/api/mcp/auth_callback",
+                )
+                .is_ok()
+        );
+        assert!(
+            store
+                .validate_authorize_request(
+                    "laca-static-client",
+                    "https://claude.com/api/mcp/auth_callback",
+                )
+                .is_ok()
+        );
+        assert!(
+            store
+                .validate_authorize_request(
+                    "laca-static-client",
+                    "https://claude.ai/api/mcp/auth_callback.evil",
+                )
+                .is_err()
         );
         assert!(
             store

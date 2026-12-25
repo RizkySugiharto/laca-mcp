@@ -78,7 +78,7 @@ sequenceDiagram
 
 ### Redirect URI Allowlist & RFC 9207 Issuer
 DCR and `/oauth/authorize` (both GET and POST, including deny redirects) enforce URL-parsed exact or path-prefix validation that rejects wildcards, credentials, query strings, fragments, backslashes, encoded slashes/dots, and `.`/`..` traversal segments:
-- **Exact matches**: `https://chatgpt.com/connector_platform_oauth_redirect`, `https://platform.openai.com/apps-manage/oauth`
+- **Exact matches**: `https://chatgpt.com/connector_platform_oauth_redirect`, `https://platform.openai.com/apps-manage/oauth`, `https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`
 - **Path-prefix matches** (non-empty suffix required): `https://chatgpt.com/connector/oauth/`, `https://oauth-redirect.googleusercontent.com/r/` and `/a/`, `https://oauth-redirect-sandbox.googleusercontent.com/r/` and `/a/`, `https://oauth-redirect-test.googleusercontent.com/r/` and `/a/`
 - **Loopback port-prefix matches** (explicit port required): `http://127.0.0.1:`, `http://localhost:`, `https://127.0.0.1:`, `https://localhost:`
 - **Optional user extensions**: `security.extra_oauth_redirect_prefixes` in `config.toml` (accepts valid exact HTTPS URLs, HTTPS non-root prefixes ending in `/`, or explicit loopback port prefixes; ignores invalid entries such as wildcards, bare origins, or non-HTTPS non-loopback URLs).
@@ -91,7 +91,7 @@ DCR falls back to the neutral default `client_name` `"MCP OAuth Client"` when om
 - **Authorization code**: 5-minute TTL, single-use, bound to `client_id`, `redirect_uri`, and PKCE `S256` `code_challenge`.
 - **Access token**: `laca_at_<32-byte-base64url>`, 30-day TTL, verified in constant time (`subtle::ConstantTimeEq`).
 - **Refresh token**: `laca_rt_<32-byte-base64url>`, 365-day TTL. On `grant_type=refresh_token`, `laca` issues a new `access_token` while returning the **exact same `refresh_token`** with an extended 365-day expiry (required by Google Connected Apps persistent account linking).
-- **Static fallback client**: `laca-static-client` (auto-initialized in `oauth_state.json` and backfilled with missing default Google and ChatGPT Web redirect entries on startup without rotating secrets or tokens) supports manual Client ID/Secret entry.
+- **Static fallback client**: `laca-static-client` (auto-initialized in `oauth_state.json` and backfilled with missing default Google, ChatGPT Web, and Claude Web redirect entries on startup without rotating secrets or tokens) supports manual Client ID/Secret entry.
 
 ---
 
