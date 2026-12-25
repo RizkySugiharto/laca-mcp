@@ -19,16 +19,24 @@ jobs:
             target: x86_64-pc-windows-msvc
             ext: zip
             bin: laca.exe
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            ext: zip
+            bin: laca.exe
           - os: macos-latest
             target: aarch64-apple-darwin
             ext: tar.gz
             bin: laca
-          - os: macos-13
+          - os: macos-latest
             target: x86_64-apple-darwin
             ext: tar.gz
             bin: laca
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            bin: laca
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
             ext: tar.gz
             bin: laca
 
@@ -58,6 +66,8 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -70,3 +80,4 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          generate_release_notes: true
