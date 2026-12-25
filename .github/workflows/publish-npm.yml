@@ -1,0 +1,90 @@
+name: Publish npm Packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override (e.g. 0.1.0); defaults to npm/package.json version"
+        required: false
+        type: string
+      publish_npmjs:
+        description: "Publish unscoped laca-mcp to npmjs.com (requires Trusted Publishing / OIDC)"
+        required: false
+        default: true
+        type: boolean
+      publish_github_packages:
+        description: "Publish scoped @rizkysugiharto/laca-mcp to GitHub Packages"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  publish-npmjs:
+    if: github.event_name == 'release' || inputs.publish_npmjs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: Upgrade npm for OIDC Trusted Publishing
+        run: npm install -g npm@latest
+      - name: Sync version (if tag or input provided)
+        shell: bash
+        run: |
+          cd npm
+          VER="${{ inputs.version }}"
+          if [ -z "$VER" ] && [ "${{ github.event_name }}" = "release" ]; then
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          if [ -n "$VER" ]; then
+            npm version "$VER" --no-git-tag-version --allow-same-version
+          fi
+      - name: Verify launcher syntax
+        run: node --check npm/bin/laca.mjs
+      - name: Publish laca-mcp to npmjs.com
+        run: |
+          cd npm
+          npm publish --provenance --access public
+
+  publish-github-packages:
+    if: github.event_name == 'release' || inputs.publish_github_packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://npm.pkg.github.com"
+          scope: "@rizkysugiharto"
+      - name: Prepare scoped @rizkysugiharto/laca-mcp package
+        shell: bash
+        run: |
+          cd npm
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.name = "@rizkysugiharto/laca-mcp";
+            const inputVer = process.env.INPUT_VER || "";
+            if (inputVer) pkg.version = inputVer;
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
+        env:
+          INPUT_VER: ${{ inputs.version }}
+      - name: Verify launcher syntax
+        run: node --check npm/bin/laca.mjs
+      - name: Publish @rizkysugiharto/laca-mcp to GitHub Packages
+        run: |
+          cd npm
+          npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -27,13 +28,36 @@ function cacheDir() {
   return path.join(os.homedir(), '.cache', 'laca', 'bin', VERSION);
 }
 
-function downloadFile(url, dest) {
+function downloadBuffer(url, redirects = 0) {
+  if (redirects > 5) return Promise.reject(new Error(`Too many redirects fetching ${url}`));
   return new Promise((resolve, reject) => {
     https.get(url, { headers: { 'User-Agent': 'laca-mcp-launcher' } }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        return resolve(downloadFile(res.headers.location, dest));
+        res.resume();
+        return resolve(downloadBuffer(res.headers.location, redirects + 1));
       }
       if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error(`HTTP ${res.statusCode} downloading ${url}`));
+      }
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve(Buffer.concat(chunks)));
+      res.on('error', reject);
+    }).on('error', reject);
+  });
+}
+
+function downloadFile(url, dest, redirects = 0) {
+  if (redirects > 5) return Promise.reject(new Error(`Too many redirects fetching ${url}`));
+  return new Promise((resolve, reject) => {
+    https.get(url, { headers: { 'User-Agent': 'laca-mcp-launcher' } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        return resolve(downloadFile(res.headers.location, dest, redirects + 1));
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
         return reject(new Error(`HTTP ${res.statusCode} downloading ${url}`));
       }
       const out = fs.createWriteStream(dest);
@@ -42,6 +66,30 @@ function downloadFile(url, dest) {
       out.on('error', reject);
     }).on('error', reject);
   });
+}
+
+async function verifyChecksum(filePath, assetName, baseUrl) {
+  if (process.env.LACA_SKIP_CHECKSUM === '1') {
+    console.error('[laca] Warning: skipping SHA-256 verification (LACA_SKIP_CHECKSUM=1).');
+    return;
+  }
+  const sumsUrl = `${baseUrl}/SHA256SUMS.txt`;
+  const sumsText = (await downloadBuffer(sumsUrl)).toString('utf8');
+  const line = sumsText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.endsWith(` ${assetName}`) || l.endsWith(`*${assetName}`));
+
+  if (!line) {
+    throw new Error(`Checksum entry for ${assetName} not found in SHA256SUMS.txt`);
+  }
+  const expected = line.split(/\s+/)[0].toLowerCase();
+  const actual = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+
+  if (actual !== expected) {
+    fs.rmSync(filePath, { force: true });
+    throw new Error(`SHA-256 mismatch for ${assetName}: expected ${expected}, got ${actual}`);
+  }
 }
 
 async function ensureBinary() {
@@ -53,10 +101,12 @@ async function ensureBinary() {
   fs.mkdirSync(dir, { recursive: true });
   const asset = `laca-${target}.${ext}`;
   const archive = path.join(dir, asset);
-  const url = `https://github.com/${REPO}/releases/download/v${VERSION}/${asset}`;
+  const baseUrl = `https://github.com/${REPO}/releases/download/v${VERSION}`;
+  const url = `${baseUrl}/${asset}`;
 
   console.error(`[laca] Downloading prebuilt Rust binary (${asset}) — no Rust install required...`);
   await downloadFile(url, archive);
+  await verifyChecksum(archive, asset, baseUrl);
 
   if (ext === 'zip') {
     const res = spawnSync('powershell.exe', [

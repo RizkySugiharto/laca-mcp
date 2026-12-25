@@ -1,22 +1,50 @@
 {
   "name": "laca-mcp",
   "version": "0.1.0",
-  "description": "Zero-Rust-install thin launcher for LACA (Local Agentic Coding Assistant MCP in Rust)",
+  "description": "Zero-Rust-install thin launcher for LACA (Local Agentic Coding Assistant MCP in Rust) — connect Gemini Web to your computer with OAuth 2.1, Tailscale Funnel, and 13 batched coding tools.",
   "type": "module",
   "bin": {
     "laca": "./bin/laca.mjs",
     "laca-mcp": "./bin/laca.mjs"
   },
   "files": [
-    "bin/"
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "gemini",
+    "gemini-web",
+    "google-gemini",
+    "rust",
+    "agentic-coding",
+    "coding-assistant",
+    "tailscale",
+    "cloudflare-tunnel",
+    "oauth2",
+    "tree-sitter",
+    "code-rag"
   ],
   "engines": {
     "node": ">=18"
   },
+  "os": [
+    "win32",
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
   "license": "PolyForm-Noncommercial-1.0.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/RizkySugiharto/laca-mcp.git"
+    "url": "git+https://github.com/RizkySugiharto/laca-mcp.git",
+    "directory": "npm"
   },
   "homepage": "https://github.com/RizkySugiharto/laca-mcp#readme",
   "bugs": {
