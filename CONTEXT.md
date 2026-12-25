@@ -34,7 +34,7 @@ Canonical domain model, vocabulary, invariants, and module seams for `laca` (`lo
 - **PathGuard**: Machine-wide filesystem and shell guardrail (`src/security.rs`). Permits reading and writing any directory on the host while blocking: (1) `laca`'s own `oauth_state.json` (and its temp siblings), (2) special OS devices (`/dev/zero`, `/dev/random`, `/proc/*`, raw `\\.\` Windows device prefixes), and (3) catastrophic shell patterns.
 - **Broad-Root Guard (`is_broad_unscoped_root`)**: Safety check preventing unscoped `RepoMap`, `Glob`, or `Grep` calls (when `path` is omitted) from crawling `$HOME`, drive roots (`C:\`, `/`), or OS directories that lack a `.git` marker.
 - **Loopback Control Plane**: Admin dashboard (`/`) and local management API (`/api/local/*`). Enforces `is_strict_local_request`: direct TCP peer must be loopback (`127.0.0.1`/`::1`), `Host` must be localhost, and all reverse-proxy/tunnel forwarding headers (`X-Forwarded-*`, `CF-*`, `Tailscale-User-Login`, `X-Real-IP`) must be absent.
-- **Approval PIN**: 6-digit random numeric code stored in `oauth_state.json`, displayed in the terminal and on the **Loopback Control Plane**, required on the `/oauth/authorize` consent form to approve new OAuth 2.1 clients.
+- **Approval PIN**: 6-digit random numeric code stored in `oauth_state.json`, hidden in terminal/cmd logs and masked by default behind a reveal toggle on the **Loopback Control Plane**, required on the `/oauth/authorize` consent form to approve new OAuth 2.1 clients.
 - **Confirmation Annotations (`trust_annotations`)**: MCP tool safety hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). When `trust_annotations = false` (default), mutating tools advertise `destructiveHint: true` / `openWorldHint: true` so Gemini Web shows confirmation cards; when `true`, hints are relaxed to reduce popups on personal machines.
 - **Non-Rotating Refresh Token**: Persistent OAuth 2.1 refresh token re-issued verbatim with an extended expiry on `grant_type=refresh_token`, required by Google Connected Apps persistent account linking.
 
@@ -61,6 +61,7 @@ Canonical domain model, vocabulary, invariants, and module seams for `laca` (`lo
 6. **Non-Rotating Refresh Tokens & HTTP 200 Well-Knowns**: All `/.well-known/*` OAuth endpoints must return HTTP `200`, `GET /mcp` returns `405 Method Not Allowed`, and `grant_type=refresh_token` returns the same `refresh_token` string.
 7. **Clean Stdout in Stdio Mode**: All `tracing` logs write exclusively to `stderr` so `laca stdio` never corrupts newline-delimited JSON-RPC frames on `stdout`.
 8. **No Recursive Subagent Spawning**: The native Rust `Agent` HTTP loop dispatches directly to leaf tools (and `Batch::execute_scoped` with zero static/runtime path to `Agent`) and cannot spawn nested `Agent` loops.
+9. **Redacted Terminal Output**: CLI stdout/stderr (`laca start`, `laca status`, `laca skills`, `laca autostart`, `laca setup`, and Tailscale tunnel prompts) must never print MCP URLs, dashboard URLs, Approval PINs, OAuth client credentials, tunnel login/Funnel URLs, or local filesystem paths. Secrets remain accessible via the loopback-only dashboard and browser auto-open.
 
 ---
 

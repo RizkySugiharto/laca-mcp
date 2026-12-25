@@ -54,9 +54,9 @@ pub async fn start_tailscale_funnel(state: Arc<AppState>, open_browser: bool) ->
             update_tunnel_status(&state, |s| {
                 s.state = "needs_login".into();
                 s.auth_url = Some(url.clone());
-                s.detail = Some(format!("Sign in to Tailscale in your browser: {url}"));
+                s.detail = Some("Sign in to Tailscale in your browser.".into());
             });
-            println!("\n[Tailscale] Sign in to link this machine:\n  {url}\n");
+            println!("\n[Tailscale] Sign in required (URL hidden; opened in browser or available in loopback dashboard).\n");
             if open_browser {
                 let _ = open::that(url);
             }
@@ -80,9 +80,9 @@ pub async fn start_tailscale_funnel(state: Arc<AppState>, open_browser: bool) ->
                 let u_owned = u.to_string();
                 update_tunnel_status(&state, |s| {
                     s.auth_url = Some(u_owned.clone());
-                    s.detail = Some(format!("Sign in to Tailscale: {u_owned}"));
+                    s.detail = Some("Sign in to Tailscale in your browser.".into());
                 });
-                println!("\n[Tailscale] Sign in URL:\n  {u_owned}\n");
+                println!("\n[Tailscale] Sign in URL hidden (opened in browser or available in loopback dashboard).\n");
                 if open_browser {
                     let _ = open::that(&u_owned);
                 }
@@ -547,12 +547,12 @@ async fn enable_funnel_with_retry(
                 update_tunnel_status(state, |s| {
                     s.state = "needs_funnel_enable".into();
                     s.funnel_enable_url = Some(enable_url.clone());
-                    s.detail = Some(format!(
-                        "Enable Tailscale Funnel on your tailnet (one-time click): {enable_url}"
-                    ));
+                    s.detail = Some(
+                        "Enable Tailscale Funnel on your tailnet (one-time click).".into(),
+                    );
                 });
                 println!(
-                    "\n[Tailscale] Funnel is not enabled yet. Click Enable in your browser:\n  {enable_url}\n"
+                    "\n[Tailscale] Funnel is not enabled yet (enable URL hidden; opened in browser or available in loopback dashboard).\n"
                 );
                 if open_browser {
                     let _ = open::that(&enable_url);

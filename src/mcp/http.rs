@@ -160,7 +160,11 @@ async fn oauth_authorize_get(
     if q.response_type.as_deref() != Some("code") {
         return (
             StatusCode::BAD_REQUEST,
-            Html("<h1>Unsupported response_type</h1><p>Only <code>response_type=code</code> is supported.</p>"),
+            Html(ui::render_error_page(
+                "UNSUPPORTED_RESPONSE_TYPE",
+                "Unsupported response_type",
+                "Only response_type=code is supported by this OAuth 2.1 server.",
+            )),
         )
             .into_response();
     }
@@ -174,7 +178,11 @@ async fn oauth_authorize_get(
         }
         Err(err) => (
             StatusCode::BAD_REQUEST,
-            Html(format!("<h1>Invalid OAuth Request</h1><p>{}</p>", ui::escape_html(&err.to_string()))),
+            Html(ui::render_error_page(
+                "INVALID_REQUEST",
+                "Invalid OAuth Request",
+                &err.to_string(),
+            )),
         )
             .into_response(),
     }
@@ -266,7 +274,15 @@ async fn oauth_authorize_post(
                     Some(&err.to_string()),
                 ))
                 .into_response(),
-                Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+                Err(e) => (
+                    StatusCode::BAD_REQUEST,
+                    Html(ui::render_error_page(
+                        "INVALID_REQUEST",
+                        "Invalid OAuth Request",
+                        &e.to_string(),
+                    )),
+                )
+                    .into_response(),
             }
         }
     }

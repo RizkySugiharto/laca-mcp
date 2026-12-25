@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use console::style;
 use dialoguer::{Select, theme::ColorfulTheme};
 use laca::autostart;
-use laca::config::{AppConfig, config_path, default_data_dir};
+use laca::config::{AppConfig, default_data_dir};
 use laca::mcp::{http::build_router, stdio::run_stdio_server};
 use laca::state::AppState;
 use laca::tunnel::start_tunnel_supervisor;
@@ -145,18 +145,12 @@ async fn main() -> Result<()> {
             let all_skills = state.skills_for_session("default");
             println!("=== LACA Status ===");
             println!("Version:            {}", env!("CARGO_PKG_VERSION"));
-            println!("Data dir:           {}", data_dir.display());
-            println!("Config file:        {}", config_path(&data_dir).display());
-            println!(
-                "Local MCP URL:      http://{}:{}/mcp",
-                cfg.server.host, cfg.server.port
-            );
-            println!(
-                "Dashboard URL:      http://{}:{}/",
-                cfg.server.host, cfg.server.port
-            );
-            if let Some(ref pub_url) = cfg.server.public_base_url {
-                println!("Last Public MCP:    {}/mcp", pub_url.trim_end_matches('/'));
+            println!("Data dir:           [hidden]");
+            println!("Config file:        [hidden]");
+            println!("Local MCP URL:      [hidden]");
+            println!("Dashboard URL:      [hidden - open with `laca start --open`]");
+            if cfg.server.public_base_url.is_some() {
+                println!("Last Public MCP:    [hidden]");
             }
             println!("Tunnel provider:    {}", cfg.tunnel.provider);
             println!(
@@ -168,11 +162,11 @@ async fn main() -> Result<()> {
                 }
             );
             println!("Filesystem access:  Any directory (full local access)");
-            println!("Default CWD:        {}", state.default_cwd.display());
-            println!("OAuth Approval PIN: {}", state.oauth.setup_pin());
-            if let Some((cid, csec)) = state.oauth.static_client_credentials() {
-                println!("Static OAuth ID:    {cid}");
-                println!("Static OAuth Sec:   {csec}");
+            println!("Default CWD:        [hidden]");
+            println!("OAuth Approval PIN: [hidden - view in loopback dashboard]");
+            if state.oauth.static_client_credentials().is_some() {
+                println!("Static OAuth ID:    [hidden]");
+                println!("Static OAuth Sec:   [hidden]");
             }
             println!("Local Skills:       {}", all_skills.all().len());
             println!(
@@ -191,14 +185,14 @@ async fn main() -> Result<()> {
             };
             println!("Found {} local skill(s):", list.len());
             for s in list {
-                println!("  - {:<34} [{}] {}", s.name, s.source, s.path.display());
+                println!("  - {:<34} [{}]", s.name, s.source);
             }
             Ok(())
         }
         Commands::Autostart { action } => match action.to_lowercase().as_str() {
             "enable" | "on" => {
-                let p = autostart::enable_autostart()?;
-                println!("Enabled autostart: {}", p.display());
+                let _p = autostart::enable_autostart()?;
+                println!("Enabled autostart. (path hidden)");
                 Ok(())
             }
             "disable" | "off" => {
@@ -214,11 +208,10 @@ async fn main() -> Result<()> {
                 Ok(())
             }
             _ => {
-                let (enabled, p) = autostart::autostart_status()?;
+                let (enabled, _p) = autostart::autostart_status()?;
                 println!(
-                    "Autostart: {} ({})",
-                    if enabled { "enabled" } else { "disabled" },
-                    p.display()
+                    "Autostart: {} (path hidden)",
+                    if enabled { "enabled" } else { "disabled" }
                 );
                 Ok(())
             }
@@ -329,9 +322,8 @@ async fn run_setup_wizard(
 
     println!();
     println!(
-        "  {} Saved config to {}",
-        style("✔").green().bold(),
-        style(config_path(&data_dir).display()).cyan()
+        "  {} Saved config (path hidden)",
+        style("✔").green().bold()
     );
     println!(
         "  {} Tunnel provider:   {}",
@@ -391,8 +383,8 @@ async fn run_http_server(data_dir: PathBuf, cfg: AppConfig, open_ui: bool) -> Re
         .with_context(|| format!("failed binding {addr} (is another instance running?)"))?;
 
     let local_dashboard = format!("http://{host}:{port}/");
-    println!("\nLACA MCP server listening on {local_dashboard}");
-    println!("  Filesystem access:       Any directory (starting CWD: {})", state.default_cwd.display());
+    println!("\nLACA MCP server started (dashboard URL hidden - open with --open).");
+    println!("  Filesystem access:       Any directory (starting CWD hidden)");
     println!(
         "  Local skills discovered: {}",
         state.skills_for_session("default").all().len()
@@ -401,7 +393,7 @@ async fn run_http_server(data_dir: PathBuf, cfg: AppConfig, open_ui: bool) -> Re
         "  Downstream MCP servers:  {}",
         state.downstream.configured_server_names().len()
     );
-    println!("  OAuth 2.1 Approval PIN:  {}\n", state.oauth.setup_pin());
+    println!("  OAuth 2.1 Approval PIN:  [hidden - view in loopback dashboard]\n");
 
     // Pre-warm configured downstream MCP servers asynchronously in parallel so first ToolSearch / invoke is instant.
     state.downstream.clone().spawn_prewarm();
@@ -410,7 +402,8 @@ async fn run_http_server(data_dir: PathBuf, cfg: AppConfig, open_ui: bool) -> Re
     let state_tunnel = state.clone();
     tokio::spawn(async move {
         if let Err(err) = start_tunnel_supervisor(state_tunnel.clone(), true).await {
-            eprintln!("\n[Tunnel] Warning: {err:#}");
+            let safe_err = redact_sensitive_text(&format!("{err:#}"));
+            eprintln!("\n[Tunnel] Warning: {safe_err}");
             eprintln!("[Tunnel] Server remains running locally. Retry with `laca start --tunnel cloudflared` or check Tailscale.\n");
             laca::tunnel::update_tunnel_status(&state_tunnel, |s| {
                 s.state = "error".into();
@@ -418,14 +411,15 @@ async fn run_http_server(data_dir: PathBuf, cfg: AppConfig, open_ui: bool) -> Re
             });
         } else {
             let ts = state_tunnel.tunnel_status.read().clone();
-            if let Some(ref mcp_url) = ts.mcp_url {
+            if ts.mcp_url.is_some() {
                 println!("============================================================");
                 println!("  READY FOR GEMINI WEB!");
-                println!("  1. Open https://gemini.google.com/devmode (or Settings -> Connected Apps)");
-                println!("  2. Click 'Create new' and paste MCP Server URL:");
-                println!("       {mcp_url}");
+                println!("  1. Open Gemini Web Developer Mode (Settings -> Connected Apps)");
+                println!("  2. Click 'Create new' and paste MCP Server URL");
+                println!("       [hidden - copy from loopback dashboard]");
                 println!("  3. Leave Client ID/Secret blank (OAuth 2.1 DCR is automatic)");
-                println!("  4. When prompted, enter PIN: {}", state_tunnel.oauth.setup_pin());
+                println!("  4. When prompted, enter your Approval PIN");
+                println!("       [hidden - copy from loopback dashboard]");
                 println!("============================================================\n");
             }
         }
@@ -448,4 +442,28 @@ async fn run_http_server(data_dir: PathBuf, cfg: AppConfig, open_ui: bool) -> Re
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     println!("\nShutting down LACA MCP server...");
+}
+
+fn redact_sensitive_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find("https://").or_else(|| rest.find("http://")) {
+        let http_idx = rest.find("http://");
+        let https_idx = rest.find("https://");
+        let start = match (http_idx, https_idx) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => idx,
+        };
+        out.push_str(&rest[..start]);
+        out.push_str("[hidden]");
+        let after = &rest[start..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\''))
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
 }

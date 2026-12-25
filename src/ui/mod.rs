@@ -6,7 +6,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -139,7 +139,10 @@ pub async fn api_revoke_all(
         return r;
     }
     let revoked = state.oauth.revoke_all_tokens().unwrap_or(0);
-    let new_pin = state.oauth.rotate_pin().unwrap_or_else(|_| state.oauth.setup_pin());
+    let new_pin = state
+        .oauth
+        .rotate_pin()
+        .unwrap_or_else(|_| state.oauth.setup_pin());
     state.record_event(
         "oauth.admin",
         format!("revoked {revoked} token(s) and rotated setup PIN"),
@@ -150,6 +153,279 @@ pub async fn api_revoke_all(
     Json(json!({ "ok": true, "revoked_tokens": revoked, "setup_pin": new_pin })).into_response()
 }
 
+const BRAND_MARK_SVG: &str = r#"<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M4 4H10V14H20V20H4V4Z" fill="currentColor"/><rect x="14" y="4" width="6" height="6" fill="currentColor"/></svg>"#;
+
+const SHARED_STYLES: &str = r#"
+@font-face {
+  font-family: 'Space Grotesk Fallback';
+  src: local('Segoe UI'), local('Arial'), local('Helvetica Neue');
+  size-adjust: 102%;
+  ascent-override: 96%;
+  descent-override: 24%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: 'JetBrains Mono Fallback';
+  src: local('Consolas'), local('Menlo'), local('Courier New');
+  size-adjust: 98%;
+  ascent-override: 98%;
+  descent-override: 26%;
+  line-gap-override: 0%;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #0f0f0f;
+  --bg-panel: #151515;
+  --bg-panel-hover: #1b1b1b;
+  --bg-inset: #0a0a0a;
+  --line: #272727;
+  --line-strong: #404040;
+  --fg: #f3f2ed;
+  --fg-muted: #a3a29c;
+  --fg-dim: #7b7a74;
+  --accent: #ff7a1a;
+  --accent-hover: #ff8f3d;
+  --accent-ink: #0f0f0f;
+  --ok: #4ade80;
+  --ok-bg: #0d2114;
+  --ok-line: #1f5c35;
+  --warn: #fbbf24;
+  --warn-bg: #241b09;
+  --warn-line: #664911;
+  --err: #f87171;
+  --err-bg: #261010;
+  --err-line: #6e2626;
+  --font-sans: 'Space Grotesk', 'Space Grotesk Fallback', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', 'JetBrains Mono Fallback', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+::selection { background: var(--accent); color: var(--accent-ink); }
+
+html {
+  scrollbar-gutter: stable;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  min-height: 100dvh;
+  overflow-x: clip;
+  scrollbar-color: var(--line-strong) var(--bg);
+  scrollbar-width: thin;
+}
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: var(--bg-inset); }
+::-webkit-scrollbar-thumb { background: var(--line-strong); }
+::-webkit-scrollbar-thumb:hover { background: #5a5a5a; }
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+  text-underline-offset: 3px;
+  touch-action: manipulation;
+}
+@media (hover: hover) and (pointer: fine) {
+  a:hover { text-decoration: underline; }
+}
+
+code, pre, .mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular { font-variant-numeric: tabular-nums; }
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  text-decoration: none;
+  color: var(--fg);
+}
+.brand-tile {
+  width: 40px;
+  height: 40px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.brand-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.05;
+}
+.brand-name {
+  font-weight: 700;
+  font-size: 16px;
+  letter-spacing: 0.08em;
+}
+.brand-sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  color: var(--fg-muted);
+  text-transform: uppercase;
+  margin-top: 3px;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 0 14px;
+  background: var(--bg-panel);
+  color: var(--fg);
+  border: 1px solid var(--line-strong);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  white-space: nowrap;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms var(--ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .btn:hover { background: var(--bg-panel-hover); border-color: var(--fg-muted); }
+}
+.btn:active { transform: scale(0.97); }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+
+.btn-primary {
+  background: var(--fg);
+  color: var(--bg);
+  border-color: var(--fg);
+}
+@media (hover: hover) and (pointer: fine) {
+  .btn-primary:hover {
+    background: #ffffff;
+    border-color: #ffffff;
+  }
+}
+
+.btn-accent {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+@media (hover: hover) and (pointer: fine) {
+  .btn-accent:hover {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+}
+
+.btn-danger {
+  background: var(--err-bg);
+  color: var(--err);
+  border-color: var(--err-line);
+}
+@media (hover: hover) and (pointer: fine) {
+  .btn-danger:hover {
+    background: #361414;
+    border-color: var(--err);
+  }
+}
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-inset);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.tag::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.tag.ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-line); }
+.tag.warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-line); }
+.tag.err { color: var(--err); background: var(--err-bg); border-color: var(--err-line); }
+.tag.accent { color: var(--accent); background: #211307; border-color: #6b330c; }
+.tag.plain::before { display: none; }
+
+.tick-frame {
+  position: relative;
+}
+.tick-frame::before,
+.tick-frame::after {
+  content: '';
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  background: var(--accent);
+  pointer-events: none;
+}
+.tick-frame::before { top: -1px; left: -1px; }
+.tick-frame::after { bottom: -1px; right: -1px; }
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 768px) {
+  .btn { min-height: 44px; padding: 0 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .btn:active { transform: none !important; }
+  .btn { transition-duration: 120ms !important; }
+}
+"#;
+
+const FAVICON_LINK: &str = r#"<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23ff7a1a'/%3E%3Cpath d='M6 6H14V18H26V26H6V6Z' fill='%230f0f0f'/%3E%3Crect x='18' y='6' width='8' height='8' fill='%230f0f0f'/%3E%3C/svg%3E" />"#;
+
+const GOOGLE_FONTS_LINK: &str = r#"<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />"#;
+
 pub fn render_consent_page(
     state: &AppState,
     client: &RegisteredClient,
@@ -158,61 +434,303 @@ pub fn render_consent_page(
 ) -> String {
     let default_cwd = escape_html(&state.default_cwd.display().to_string());
     let err_banner = error
-        .map(|e| format!("<div class='err'>{}</div>", escape_html(e)))
+        .map(|e| {
+            format!(
+                r#"<div class="alert-err" role="alert"><span class="alert-code">ERR.AUTH</span><span>{}</span></div>"#,
+                escape_html(e)
+            )
+        })
         .unwrap_or_default();
 
     format!(
-        r#"<!doctype html>
+        r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Approve LACA MCP Connection</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content" />
+<meta name="theme-color" content="#0a0a0a" />
+<meta name="color-scheme" content="dark" />
+<title>Authorize Connection | LACA MCP</title>
+{favicon}
+{fonts}
 <style>
-  body {{ font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background:#0d1117; color:#e6edf3; margin:0; padding:32px 16px; display:flex; justify-content:center; }}
-  .card {{ max-width:520px; width:100%; background:#161b22; border:1px solid #30363d; border-radius:12px; padding:24px; }}
-  h1 {{ font-size:20px; margin:0 0 8px; }}
-  p {{ color:#8b949e; font-size:14px; line-height:1.5; }}
-  .meta {{ background:#0d1117; border:1px solid #30363d; border-radius:8px; padding:12px; font-size:13px; margin:16px 0; }}
-  code {{ font-family: ui-monospace, SFMono-Regular, monospace; color:#79c0ff; word-break:break-all; }}
-  label {{ display:block; font-size:13px; font-weight:600; margin:16px 0 6px; }}
-  input[type=text] {{ width:100%; box-sizing:border-box; padding:10px 12px; font-size:18px; letter-spacing:4px; font-family:ui-monospace,monospace; background:#0d1117; color:#e6edf3; border:1px solid #30363d; border-radius:8px; }}
-  .actions {{ display:flex; gap:12px; margin-top:20px; }}
-  button {{ flex:1; padding:10px 16px; border-radius:8px; font-weight:600; font-size:14px; cursor:pointer; border:1px solid transparent; }}
-  .approve {{ background:#238636; color:#fff; }}
-  .deny {{ background:#21262d; color:#f85149; border-color:#30363d; }}
-  .err {{ background:#3d191e; border:1px solid #f85149; color:#ffa198; padding:10px 12px; border-radius:8px; font-size:13px; margin-bottom:14px; }}
+{styles}
+body {{
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  background-image: radial-gradient(rgba(255,255,255,0.06) 1px, transparent 1px);
+  background-size: 28px 28px;
+}}
+.shell {{
+  width: 100%;
+  max-width: 580px;
+  background: var(--bg-panel);
+  border: 1px solid var(--line-strong);
+}}
+.shell-head {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-inset);
+}}
+.shell-body {{
+  padding: 20px 24px 20px;
+}}
+h1 {{
+  font-size: clamp(22px, 3.6vw, 28px);
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.1;
+  margin: 0 0 8px;
+}}
+.lead {{
+  color: var(--fg-muted);
+  font-size: 13px;
+  margin: 0 0 16px;
+  max-width: 52ch;
+}}
+.lead strong {{ color: var(--fg); font-weight: 600; }}
+.alert-err {{
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--err-bg);
+  border: 1px solid var(--err-line);
+  color: #fecaca;
+  font-size: 13px;
+  margin-bottom: 18px;
+}}
+.alert-code {{
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--err);
+  flex-shrink: 0;
+  padding-top: 1px;
+}}
+.spec-grid {{
+  border: 1px solid var(--line);
+  background: var(--bg-inset);
+  margin: 0 0 16px;
+}}
+.spec-row {{
+  display: grid;
+  grid-template-columns: 140px 1fr;
+  gap: 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  align-items: baseline;
+}}
+.spec-row:last-child {{ border-bottom: 0; }}
+.spec-key {{
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+}}
+.spec-val {{
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}}
+.spec-val.warn {{ color: var(--warn); }}
+.field-label {{
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fg);
+  margin-bottom: 8px;
+}}
+.field-hint {{
+  display: block;
+  font-size: 12px;
+  color: var(--fg-muted);
+  margin-bottom: 10px;
+}}
+.pin-field {{
+  position: relative;
+  display: flex;
+  align-items: stretch;
+}}
+.pin-input {{
+  width: 100%;
+  min-height: 56px;
+  padding: 12px 52px;
+  background: var(--bg-inset);
+  color: var(--accent);
+  border: 1px solid var(--line-strong);
+  font-family: var(--font-mono);
+  font-size: clamp(22px, 6vw, 28px);
+  font-weight: 700;
+  letter-spacing: 0.3em;
+  text-align: center;
+  caret-color: var(--accent);
+  transition: border-color 140ms ease;
+}}
+.pin-eye {{
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 48px;
+  background: transparent;
+  color: var(--fg-muted);
+  border: 0;
+  border-left: 1px solid var(--line);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: manipulation;
+}}
+@media (hover: hover) and (pointer: fine) {{
+  .pin-eye:hover {{ color: var(--fg); background: var(--bg-panel-hover); }}
+}}
+.pin-eye[aria-pressed="true"] {{ color: var(--accent); }}
+.pin-input::placeholder {{ color: #696861; letter-spacing: 0.3em; }}
+.pin-input:focus {{ border-color: var(--accent); outline: none; }}
+.actions {{
+  display: grid;
+  grid-template-columns: 1fr 1.4fr;
+  gap: 12px;
+  margin-top: 22px;
+}}
+.actions .btn {{ min-height: 46px; }}
+.shell-foot {{
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-inset);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+}}
+@media (max-width: 520px) {{
+  .spec-row {{ grid-template-columns: 1fr; gap: 4px; }}
+  .actions {{ grid-template-columns: 1fr; }}
+  .shell-body {{ padding: 20px 16px; }}
+}}
 </style>
 </head>
 <body>
-<div class="card">
-  <h1>Authorize Local Coding Assistant</h1>
-  <p><strong>{client_name}</strong> is requesting OAuth 2.1 access to your local <code>laca</code> MCP server.</p>
-  {err_banner}
-  <div class="meta">
-    <div><strong>Client ID:</strong> <code>{client_id}</code></div>
-    <div><strong>Redirect:</strong> <code>{redirect_uri}</code></div>
-    <div><strong>Scope:</strong> <code>{scope}</code></div>
-    <div style="margin-top:8px"><strong>Filesystem Access:</strong> <code>Full local machine access (any directory)</code></div>
-    <div style="margin-top:4px"><strong>Starting CWD:</strong> <code>{default_cwd}</code></div>
-  </div>
-  <form method="POST" action="/oauth/authorize">
-    <input type="hidden" name="client_id" value="{client_id}" />
-    <input type="hidden" name="redirect_uri" value="{redirect_uri}" />
-    <input type="hidden" name="state" value="{state_val}" />
-    <input type="hidden" name="scope" value="{scope}" />
-    <input type="hidden" name="code_challenge" value="{challenge}" />
-    <input type="hidden" name="code_challenge_method" value="{challenge_method}" />
-    <label for="pin">Enter your 6-digit LACA Setup PIN (shown in terminal / localhost dashboard):</label>
-    <input id="pin" name="pin" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" required autofocus />
-    <div class="actions">
-      <button class="deny" type="submit" name="action" value="deny" formnovalidate>Deny</button>
-      <button class="approve" type="submit" name="action" value="approve">Approve Access</button>
+<main class="shell tick-frame">
+  <div class="shell-head">
+    <div class="brand">
+      <span class="brand-tile">{brand_svg}</span>
+      <span class="brand-text">
+        <span class="brand-name">LACA</span>
+        <span class="brand-sub">OAuth 2.1 Consent</span>
+      </span>
     </div>
-  </form>
-</div>
+    <span class="tag accent">PKCE S256</span>
+  </div>
+  <div class="shell-body">
+    <h1>Authorize local MCP access</h1>
+    <p class="lead"><strong dir="auto">{client_name}</strong> requests permission to connect to your local LACA coding assistant server over OAuth 2.1.</p>
+    {err_banner}
+    <div class="spec-grid">
+      <div class="spec-row">
+        <span class="spec-key">Client ID</span>
+        <span class="spec-val">{client_id}</span>
+      </div>
+      <div class="spec-row">
+        <span class="spec-key">Redirect URI</span>
+        <span class="spec-val">{redirect_uri}</span>
+      </div>
+      <div class="spec-row">
+        <span class="spec-key">Scope</span>
+        <span class="spec-val">{scope}</span>
+      </div>
+      <div class="spec-row">
+        <span class="spec-key">Filesystem</span>
+        <span class="spec-val warn">Full local machine access (any directory)</span>
+      </div>
+      <div class="spec-row">
+        <span class="spec-key">Starting CWD</span>
+        <span class="spec-val">{default_cwd}</span>
+      </div>
+    </div>
+    <form method="POST" action="/oauth/authorize">
+      <input type="hidden" name="client_id" value="{client_id}" />
+      <input type="hidden" name="redirect_uri" value="{redirect_uri}" />
+      <input type="hidden" name="state" value="{state_val}" />
+      <input type="hidden" name="scope" value="{scope}" />
+      <input type="hidden" name="code_challenge" value="{challenge}" />
+      <input type="hidden" name="code_challenge_method" value="{challenge_method}" />
+      <label class="field-label" for="pin">6-Digit Approval PIN</label>
+      <span class="field-hint">Copy this PIN from your terminal output or localhost control plane.</span>
+      <div class="pin-field">
+        <input class="pin-input" id="pin" name="pin" type="password" inputmode="numeric" maxlength="6" pattern="[0-9]{{6}}" autocomplete="one-time-code" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="••••••" required autofocus />
+        <button class="pin-eye" type="button" id="btn-toggle-pin" aria-label="Show Approval PIN" aria-pressed="false" title="Show Approval PIN">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+      </div>
+      <div class="actions">
+        <button class="btn" type="submit" name="action" value="deny" formnovalidate>Deny Request</button>
+        <button class="btn btn-primary" type="submit" name="action" value="approve">Approve Access</button>
+      </div>
+    </form>
+  </div>
+  <div class="shell-foot">
+    <span>SEC.GATE // LOOPBACK PIN</span>
+    <span>V{version}</span>
+  </div>
+</main>
+<script>
+(function() {{
+  var pin = document.getElementById('pin');
+  var tog = document.getElementById('btn-toggle-pin');
+  var showSvg = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+  var hideSvg = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a21.8 21.8 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a21.8 21.8 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="2" y1="2" x2="22" y2="22"/></svg>';
+  if (pin && tog) {{
+    tog.addEventListener('click', function() {{
+      var showing = pin.type === 'text';
+      pin.type = showing ? 'password' : 'text';
+      tog.setAttribute('aria-pressed', showing ? 'false' : 'true');
+      tog.setAttribute('aria-label', showing ? 'Show Approval PIN' : 'Hide Approval PIN');
+      tog.title = showing ? 'Show Approval PIN' : 'Hide Approval PIN';
+      tog.innerHTML = showing ? showSvg : hideSvg;
+    }});
+  }}
+  if (!pin) return;
+  pin.addEventListener('input', function() {{
+    var cleaned = pin.value.replace(/\D/g, '').slice(0, 6);
+    if (pin.value !== cleaned) pin.value = cleaned;
+  }});
+  pin.addEventListener('paste', function(e) {{
+    var text = (e.clipboardData || window.clipboardData).getData('text') || '';
+    var cleaned = text.replace(/\D/g, '').slice(0, 6);
+    if (cleaned) {{
+      e.preventDefault();
+      pin.value = cleaned;
+    }}
+  }});
+}})();
+</script>
 </body>
-</html>"#,
+</html>"##,
+        favicon = FAVICON_LINK,
+        fonts = GOOGLE_FONTS_LINK,
+        styles = SHARED_STYLES,
+        brand_svg = BRAND_MARK_SVG,
         client_name = escape_html(&client.client_name),
         client_id = escape_html(&q.client_id),
         redirect_uri = escape_html(&q.redirect_uri),
@@ -220,6 +738,123 @@ pub fn render_consent_page(
         scope = escape_html(q.scope.as_deref().unwrap_or("mcp")),
         challenge = escape_html(q.code_challenge.as_deref().unwrap_or("")),
         challenge_method = escape_html(q.code_challenge_method.as_deref().unwrap_or("")),
+        version = env!("CARGO_PKG_VERSION"),
+    )
+}
+
+pub fn render_error_page(code: &str, title: &str, message: &str) -> String {
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content" />
+<meta name="theme-color" content="#0a0a0a" />
+<meta name="color-scheme" content="dark" />
+<title>{title} | LACA MCP</title>
+{favicon}
+{fonts}
+<style>
+{styles}
+body {{
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  background-image: radial-gradient(rgba(255,255,255,0.05) 1px, transparent 1px);
+  background-size: 28px 28px;
+}}
+.err-card {{
+  width: 100%;
+  max-width: 520px;
+  background: var(--bg-panel);
+  border: 1px solid var(--line-strong);
+}}
+.err-head {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-inset);
+}}
+.err-body {{
+  padding: 28px 24px;
+}}
+.err-status {{
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: var(--err);
+  margin-bottom: 10px;
+}}
+h1 {{
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin: 0 0 12px;
+  line-height: 1.15;
+}}
+p {{
+  color: var(--fg-muted);
+  margin: 0 0 22px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}}
+code {{
+  color: var(--fg);
+  background: var(--bg-inset);
+  border: 1px solid var(--line);
+  padding: 1px 5px;
+}}
+.err-foot {{
+  padding: 12px 20px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-inset);
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+}}
+</style>
+</head>
+<body>
+<main class="err-card tick-frame" role="alert">
+  <div class="err-head">
+    <div class="brand">
+      <span class="brand-tile">{brand_svg}</span>
+      <span class="brand-text">
+        <span class="brand-name">LACA</span>
+        <span class="brand-sub">OAuth Error</span>
+      </span>
+    </div>
+    <span class="tag err">{code}</span>
+  </div>
+  <div class="err-body">
+    <div class="err-status">HTTP 400 // REQUEST REJECTED</div>
+    <h1>{title}</h1>
+    <p>{message}</p>
+    <a class="btn" href="/">Open Control Plane</a>
+  </div>
+  <div class="err-foot">
+    <span>Check your client OAuth configuration and retry.</span>
+    <span>V{version}</span>
+  </div>
+</main>
+</body>
+</html>"##,
+        favicon = FAVICON_LINK,
+        fonts = GOOGLE_FONTS_LINK,
+        styles = SHARED_STYLES,
+        brand_svg = BRAND_MARK_SVG,
+        code = escape_html(code),
+        title = escape_html(title),
+        message = escape_html(message),
+        version = env!("CARGO_PKG_VERSION"),
     )
 }
 
@@ -231,166 +866,1860 @@ pub fn escape_html(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-const DASHBOARD_HTML: &str = r#"<!doctype html>
+const DASHBOARD_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>LACA — Local Agentic Coding Assistant MCP</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content" />
+<meta name="theme-color" content="#0a0a0a" />
+<meta name="color-scheme" content="dark" />
+<title>LACA | Local Agentic Coding Assistant MCP</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23ff7a1a'/%3E%3Cpath d='M6 6H14V18H26V26H6V6Z' fill='%230f0f0f'/%3E%3Crect x='18' y='6' width='8' height='8' fill='%230f0f0f'/%3E%3C/svg%3E" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
 <style>
-  :root { color-scheme: dark; }
-  body { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background:#0d1117; color:#e6edf3; margin:0; padding:24px; }
-  .wrap { max-width:1080px; margin:0 auto; }
-  header { display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid #30363d; padding-bottom:16px; margin-bottom:20px; }
-  h1 { font-size:20px; margin:0; }
-  .badge { font-size:12px; padding:3px 8px; border-radius:999px; background:#1f2937; border:1px solid #374151; color:#93c5fd; }
-  .badge.ok { background:#0f291e; border-color:#238636; color:#3fb950; }
-  .badge.warn { background:#33260d; border-color:#d29922; color:#e3b341; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(310px, 1fr)); gap:16px; margin-bottom:16px; }
-  .card { background:#161b22; border:1px solid #30363d; border-radius:10px; padding:16px; }
-  .card h2 { font-size:14px; text-transform:uppercase; letter-spacing:0.05em; color:#8b949e; margin:0 0 12px; }
-  code, pre { font-family: ui-monospace, SFMono-Regular, monospace; font-size:13px; }
-  .copy-row { display:flex; gap:8px; align-items:center; background:#0d1117; border:1px solid #30363d; border-radius:6px; padding:8px 10px; margin:8px 0; }
-  .copy-row code { flex:1; overflow-x:auto; color:#79c0ff; }
-  button { background:#21262d; color:#e6edf3; border:1px solid #30363d; border-radius:6px; padding:6px 10px; font-size:12px; cursor:pointer; }
-  button:hover { background:#30363d; }
-  .pin { font-size:24px; font-weight:700; letter-spacing:6px; color:#3fb950; }
-  .list { max-height:220px; overflow-y:auto; font-size:13px; }
-  .row { padding:6px 0; border-bottom:1px solid #21262d; display:flex; justify-content:space-between; gap:10px; }
-  .muted { color:#8b949e; font-size:12px; }
-  a { color:#58a6ff; }
+@font-face {
+  font-family: 'Space Grotesk Fallback';
+  src: local('Segoe UI'), local('Arial'), local('Helvetica Neue');
+  size-adjust: 102%;
+  ascent-override: 96%;
+  descent-override: 24%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: 'JetBrains Mono Fallback';
+  src: local('Consolas'), local('Menlo'), local('Courier New');
+  size-adjust: 98%;
+  ascent-override: 98%;
+  descent-override: 26%;
+  line-gap-override: 0%;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #0f0f0f;
+  --bg-panel: #151515;
+  --bg-panel-hover: #1b1b1b;
+  --bg-inset: #0a0a0a;
+  --line: #272727;
+  --line-strong: #404040;
+  --fg: #f3f2ed;
+  --fg-muted: #a3a29c;
+  --fg-dim: #7b7a74;
+  --accent: #ff7a1a;
+  --accent-hover: #ff8f3d;
+  --accent-ink: #0f0f0f;
+  --ok: #4ade80;
+  --ok-bg: #0d2114;
+  --ok-line: #1f5c35;
+  --warn: #fbbf24;
+  --warn-bg: #241b09;
+  --warn-line: #664911;
+  --err: #f87171;
+  --err-bg: #261010;
+  --err-line: #6e2626;
+  --font-sans: 'Space Grotesk', 'Space Grotesk Fallback', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', 'JetBrains Mono Fallback', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+::selection { background: var(--accent); color: var(--accent-ink); }
+
+html {
+  scrollbar-gutter: stable;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  min-height: 100dvh;
+  overflow-x: clip;
+  scrollbar-color: var(--line-strong) var(--bg);
+  scrollbar-width: thin;
+}
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: var(--bg-inset); }
+::-webkit-scrollbar-thumb { background: var(--line-strong); }
+::-webkit-scrollbar-thumb:hover { background: #5a5a5a; }
+
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+a { color: var(--accent); text-decoration: none; text-underline-offset: 3px; touch-action: manipulation; }
+@media (hover: hover) and (pointer: fine) {
+  a:hover { text-decoration: underline; }
+}
+code, pre, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.tabular { font-variant-numeric: tabular-nums; }
+
+.topbar {
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-inset);
+  position: sticky;
+  top: 0;
+  z-index: 30;
+}
+.topbar-inner {
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: env(safe-area-inset-top, 0px) max(24px, env(safe-area-inset-right, 0px)) 0 max(24px, env(safe-area-inset-left, 0px));
+  min-height: calc(68px + env(safe-area-inset-top, 0px));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--fg);
+  text-decoration: none;
+  flex-shrink: 0;
+}
+.brand-tile {
+  width: 40px;
+  height: 40px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.brand-text { display: flex; flex-direction: column; line-height: 1.05; }
+.brand-name { font-weight: 700; font-size: 16px; letter-spacing: 0.08em; }
+.brand-sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  color: var(--fg-muted);
+  text-transform: uppercase;
+  margin-top: 3px;
+}
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex-shrink: 1;
+}
+#tunnel-badge {
+  min-width: 148px;
+  justify-content: center;
+  max-width: 48vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.top-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.wrap {
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: 24px 24px 56px;
+}
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-panel);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.tag::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.tag.ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-line); }
+.tag.warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-line); }
+.tag.err { color: var(--err); background: var(--err-bg); border-color: var(--err-line); }
+.tag.accent { color: var(--accent); background: #211307; border-color: #6b330c; }
+.tag.plain::before { display: none; }
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 0 14px;
+  background: var(--bg-panel);
+  color: var(--fg);
+  border: 1px solid var(--line-strong);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  cursor: pointer;
+  white-space: nowrap;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms var(--ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .btn:hover { background: var(--bg-panel-hover); border-color: var(--fg-muted); }
+  .btn-primary:hover { background: #ffffff; border-color: #ffffff; }
+  .btn-accent:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .btn-danger:hover { background: #361414; border-color: var(--err); }
+}
+.btn:active { transform: scale(0.97); }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+.btn-primary { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+.btn-accent { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.btn-danger { background: var(--err-bg); color: var(--err); border-color: var(--err-line); }
+
+/* Hero Connection Deck */
+.hero-grid {
+  display: grid;
+  grid-template-columns: 1.55fr 1fr;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-panel);
+  position: relative;
+  overflow: hidden;
+}
+.hero-grid::before,
+.hero-grid::after {
+  content: '';
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 2;
+}
+.hero-grid::before { top: 0; left: 0; }
+.hero-grid::after { bottom: 0; right: 0; }
+
+.hero-main {
+  position: relative;
+  padding: 28px 28px 26px;
+  border-right: 1px solid var(--line);
+  background-image: radial-gradient(rgba(255,255,255,0.06) 1px, transparent 1px);
+  background-size: 24px 24px;
+  overflow: hidden;
+  min-width: 0;
+}
+.watermark {
+  position: absolute;
+  right: 14px;
+  bottom: -24px;
+  font-size: clamp(92px, 12vw, 156px);
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  line-height: 0.85;
+  color: rgba(255, 255, 255, 0.035);
+  pointer-events: none;
+  user-select: none;
+}
+.hero-head-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  margin-bottom: 10px;
+}
+#server-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hero-main h1 {
+  font-size: clamp(28px, 3.6vw, 40px);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+  margin: 0;
+}
+.hero-desc {
+  color: var(--fg-muted);
+  font-size: 14px;
+  margin: 0 0 22px;
+  max-width: 58ch;
+  position: relative;
+  z-index: 1;
+}
+.field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+  margin-bottom: 8px;
+  position: relative;
+  z-index: 1;
+}
+.copy-bar {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-inset);
+  position: relative;
+  z-index: 1;
+  transition: border-color 140ms ease;
+}
+.copy-bar:focus-within {
+  border-color: var(--accent);
+}
+.copy-bar code {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 10px 14px;
+  font-size: 13px;
+  color: var(--fg);
+  overflow-x: auto;
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
+}
+.copy-bar code.is-masked {
+  color: var(--fg-muted);
+  letter-spacing: 0.14em;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.copy-bar-actions {
+  display: flex;
+  align-items: stretch;
+  flex-shrink: 0;
+}
+.copy-bar .btn {
+  border: 0;
+  border-left: 1px solid var(--line-strong);
+  min-height: 44px;
+  min-width: 112px;
+}
+.icon-btn {
+  width: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  background: var(--bg-panel);
+  color: var(--fg-muted);
+  border: 0;
+  border-left: 1px solid var(--line-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  transition: background 140ms ease, color 140ms ease, transform 140ms var(--ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .icon-btn:hover { background: var(--bg-panel-hover); color: var(--fg); }
+}
+.icon-btn:active { transform: scale(0.95); }
+.icon-btn[aria-pressed="true"] { color: var(--accent); }
+.tunnel-note {
+  margin-top: 12px;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--fg-muted);
+  position: relative;
+  z-index: 1;
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.tunnel-note.action {
+  border-color: var(--warn-line);
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.tunnel-note.action a {
+  color: #fff;
+  font-weight: 700;
+  text-decoration: underline;
+}
+
+.hero-pin {
+  padding: 28px 24px 24px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 18px;
+  background: var(--bg-panel);
+  min-width: 0;
+}
+.pin-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+}
+.pin-display {
+  position: relative;
+  margin: 12px 0;
+  padding: 16px 52px;
+  min-height: 82px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-inset);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.pin-toggle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  height: auto;
+  border-left: 1px solid var(--line);
+  background: transparent;
+}
+.pin-value.is-masked {
+  letter-spacing: 0.28em;
+  padding-left: 0.28em;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.pin-value {
+  font-family: var(--font-mono);
+  font-size: clamp(24px, 7vw, 42px);
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  padding-left: 0.22em;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.pin-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.pin-meta {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.kv-inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+}
+.kv-inline .k {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--fg-muted);
+}
+
+/* LUMEN-style Tabular KPI Strip */
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  border: 1px solid var(--line);
+  border-top: 0;
+  background: var(--bg-inset);
+  margin-bottom: 24px;
+}
+.kpi-cell {
+  padding: 18px 20px;
+  border-right: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+}
+.kpi-cell:last-child { border-right: 0; }
+.kpi-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+}
+.kpi-idx { color: var(--fg-dim); }
+.kpi-num {
+  font-size: clamp(28px, 3vw, 38px);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1;
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+.kpi-sub {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Console Section */
+.console-shell {
+  border: 1px solid var(--line);
+  background: var(--bg-panel);
+}
+.console-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-inset);
+  flex-wrap: wrap;
+}
+.tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  scroll-padding-inline: 16px;
+  scroll-snap-type: x proximity;
+  -webkit-overflow-scrolling: touch;
+}
+.tabs .tab-btn { scroll-snap-align: start; }
+.tabs::-webkit-scrollbar { display: none; }
+.tab-btn {
+  position: relative;
+  min-height: 48px;
+  padding: 0 16px;
+  background: transparent;
+  color: var(--fg-muted);
+  border: 0;
+  border-bottom: 2px solid transparent;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: color 120ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .tab-btn:hover { color: var(--fg); }
+}
+.tab-btn[aria-selected="true"] {
+  color: var(--fg);
+  border-bottom-color: var(--accent);
+}
+.tab-count {
+  font-size: 10px;
+  padding: 1px 6px;
+  min-width: 24px;
+  text-align: center;
+  background: var(--bg-panel);
+  border: 1px solid var(--line);
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+.tab-btn[aria-selected="true"] .tab-count {
+  border-color: #6b330c;
+  color: var(--accent);
+  background: #211307;
+}
+.console-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+}
+.search-input {
+  width: 240px;
+  min-height: 36px;
+  padding: 0 12px;
+  background: var(--bg-panel);
+  color: var(--fg);
+  border: 1px solid var(--line-strong);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  caret-color: var(--accent);
+}
+.search-input::placeholder { color: var(--fg-dim); }
+.search-input:focus { border-color: var(--accent); outline: none; }
+
+.panel-body {
+  padding: 0;
+}
+.panel-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-panel);
+  flex-wrap: wrap;
+}
+.panel-toolbar-note {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.table-scroll {
+  overflow-x: auto;
+  max-height: 460px;
+  min-height: 180px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+table {
+  width: 100%;
+  min-width: 600px;
+  table-layout: fixed;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 13px;
+}
+table.tbl-clients { min-width: 680px; }
+thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-inset);
+  border-bottom: 1px solid var(--line);
+  padding: 10px 16px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+tbody tr {
+  border-bottom: 1px solid var(--line);
+}
+tbody tr:last-child { border-bottom: 0; }
+@media (hover: hover) and (pointer: fine) {
+  tbody tr:hover { background: var(--bg-panel-hover); }
+}
+tbody tr.is-error { background: rgba(248, 113, 113, 0.05); }
+tbody td {
+  padding: 11px 16px;
+  vertical-align: middle;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.td-mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.td-muted { color: var(--fg-muted); }
+.cell-btn {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: color 120ms ease, background 120ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .cell-btn:hover {
+    color: var(--fg);
+    background: rgba(255, 122, 26, 0.1);
+  }
+}
+.cell-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 0;
+}
+.inspect-pre {
+  margin: 0 0 18px;
+  padding: 12px 14px;
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-inset);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.status-banner {
+  position: fixed;
+  left: max(20px, env(safe-area-inset-left, 0px));
+  bottom: max(20px, env(safe-area-inset-bottom, 0px));
+  z-index: 65;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  max-width: min(520px, calc(100vw - 40px));
+  background: var(--err-bg);
+  border: 1px solid var(--err-line);
+  border-top: 2px solid var(--err);
+  color: #fecaca;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.split-info {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-bottom: 1px solid var(--line);
+}
+.split-cell {
+  padding: 16px 20px;
+  border-right: 1px solid var(--line);
+}
+.split-cell:last-child { border-right: 0; }
+.split-cell h3 {
+  margin: 0 0 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+}
+.cwd-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cwd-item {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: var(--bg-inset);
+  overflow-wrap: anywhere;
+}
+
+.empty-state {
+  padding: 44px 24px;
+  text-align: center;
+  color: var(--fg-muted);
+}
+.empty-state strong {
+  display: block;
+  color: var(--fg);
+  font-size: 14px;
+  margin-bottom: 6px;
+}
+.empty-state span {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+/* Modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.76);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 60;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 140ms var(--ease-out), visibility 140ms var(--ease-out);
+}
+.modal-backdrop.open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity 200ms var(--ease-out), visibility 200ms var(--ease-out);
+}
+.modal {
+  width: 100%;
+  max-width: 440px;
+  background: var(--bg-panel);
+  border: 1px solid var(--line-strong);
+  padding: 24px;
+  transform: scale(0.96);
+  transition: transform 140ms var(--ease-out);
+}
+.modal-backdrop.open .modal {
+  transform: scale(1);
+  transition: transform 220ms var(--ease-out);
+}
+.modal h2 {
+  margin: 0 0 8px;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.modal p {
+  margin: 0 0 20px;
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+.modal-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+/* Toast */
+.toast {
+  position: fixed;
+  right: max(20px, env(safe-area-inset-right, 0px));
+  bottom: max(20px, env(safe-area-inset-bottom, 0px));
+  z-index: 70;
+  padding: 12px 16px;
+  background: var(--bg-inset);
+  border: 1px solid var(--line-strong);
+  border-top: 2px solid var(--accent);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  opacity: 0;
+  transform: translateY(10px) scale(0.98);
+  pointer-events: none;
+  transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+  max-width: calc(100vw - 40px);
+}
+.toast.show {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
+  transition: opacity 220ms var(--ease-out), transform 260ms var(--ease-out);
+}
+.toast.err { border-top-color: var(--err); color: #fecaca; }
+
+.foot {
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: 16px max(24px, env(safe-area-inset-right, 0px)) max(28px, env(safe-area-inset-bottom, 0px)) max(24px, env(safe-area-inset-left, 0px));
+  border-top: 1px solid var(--line);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+@media (pointer: coarse) {
+  input, textarea, select { font-size: 16px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn:active, .modal, .toast { transform: none !important; }
+  .btn, .modal, .modal-backdrop, .toast, .tab-btn { transition-duration: 120ms !important; }
+}
+
+.hidden { display: none !important; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 960px) {
+  .hero-grid { grid-template-columns: 1fr; }
+  .hero-main { border-right: 0; border-bottom: 1px solid var(--line); }
+  .kpi-strip { grid-template-columns: repeat(2, 1fr); }
+  .kpi-cell:nth-child(2) { border-right: 0; }
+  .kpi-cell:nth-child(1), .kpi-cell:nth-child(2) { border-bottom: 1px solid var(--line); }
+  .split-info { grid-template-columns: 1fr; }
+  .split-cell { border-right: 0; border-bottom: 1px solid var(--line); }
+  .split-cell:last-child { border-bottom: 0; }
+}
+
+@media (max-width: 768px) {
+  .topbar-inner { padding: 0 16px; min-height: 62px; }
+  .top-meta { display: none; }
+  .wrap { padding: 16px 16px 40px; }
+  .hero-main, .hero-pin { padding: 20px 16px; }
+  .btn, .tab-btn, .search-input { min-height: 44px; }
+  .console-tools { width: 100%; padding: 0 0 10px; }
+  .search-input { width: 100%; }
+  .copy-bar { flex-direction: column; }
+  .copy-bar-actions { border-top: 1px solid var(--line-strong); }
+  .copy-bar-actions .icon-btn { border-left: 0; border-right: 1px solid var(--line-strong); }
+  .copy-bar-actions .btn { flex: 1; border-left: 0; }
+  thead th, tbody td { padding: 10px 14px; }
+}
+
+@media (max-width: 480px) {
+  .kpi-strip { grid-template-columns: 1fr; }
+  .kpi-cell { border-right: 0; border-bottom: 1px solid var(--line); }
+  .kpi-cell:last-child { border-bottom: 0; }
+  .pin-actions { grid-template-columns: 1fr; }
+  .pin-value { letter-spacing: 0.14em; padding-left: 0.14em; }
+  .brand-sub { display: none; }
+  .modal-actions { grid-template-columns: 1fr; }
+}
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <div>
-      <h1>LACA — Local Agentic Coding Assistant MCP</h1>
-      <div class="muted">Loopback-only control plane (blocked on public tunnel)</div>
-    </div>
-    <div><span id="tunnel-badge" class="badge">loading...</span></div>
-  </header>
-
-  <div class="grid">
-    <div class="card">
-      <h2>Gemini Web Connection</h2>
-      <div class="muted">Paste this HTTPS URL in Gemini Web → Settings → Developer Mode (or Connected Apps → Custom):</div>
-      <div class="copy-row">
-        <code id="mcp-url">Waiting for tunnel...</code>
-        <button onclick="copyText('mcp-url')">Copy</button>
-      </div>
-      <div id="tunnel-action" class="muted" style="margin-top:8px"></div>
-      <div class="muted" style="margin-top:12px">OAuth 2.1 Approval PIN (enter on the consent popup):</div>
-      <div class="copy-row">
-        <code id="setup-pin" class="pin">------</code>
-        <button onclick="copyText('setup-pin')">Copy</button>
-        <button onclick="rotatePin()">Rotate</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>Filesystem &amp; Capabilities</h2>
-      <div class="row"><span>Filesystem Access</span><span class="badge ok">Any directory</span></div>
-      <div class="row"><span>Gemini Confirmations</span><span id="confirm-mode" class="badge">standard</span></div>
-      <div class="muted" style="margin-top:8px">Active session directories:</div>
-      <div id="active-cwds" class="list"></div>
-      <div class="muted" style="margin-top:10px">
-        Local Skills: <strong id="skills-count">0</strong>
-        <button style="margin-left:8px" onclick="refreshSkills()">Rescan</button>
-      </div>
-      <div class="muted" style="margin-top:6px">
-        Downstream MCPs: <span id="downstream">none</span>
-        <button style="margin-left:8px" onclick="refreshDownstream()">Refresh MCPs</button>
-      </div>
-      <div id="downstream-list" class="list" style="margin-top:6px"></div>
-      <div class="muted" style="margin-top:6px">
-        OAuth Active Tokens: <strong id="tokens-count">0</strong>
-        <button style="margin-left:8px" onclick="revokeAll()">Revoke All</button>
-      </div>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/">
+      <span class="brand-tile">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <path d="M4 4H10V14H20V20H4V4Z" fill="currentColor"/>
+          <rect x="14" y="4" width="6" height="6" fill="currentColor"/>
+        </svg>
+      </span>
+      <span class="brand-text">
+        <span class="brand-name">LACA</span>
+        <span class="brand-sub">Loopback Control Plane</span>
+      </span>
+    </a>
+    <div class="topbar-right">
+      <span id="meta-version" class="top-meta">V--</span>
+      <span id="tunnel-badge" class="tag">loading</span>
     </div>
   </div>
+</header>
 
-  <div class="card">
-    <h2>Live MCP &amp; OAuth Event Log</h2>
-    <div id="events" class="list"></div>
+<main class="wrap">
+  <div id="sync-error" class="status-banner hidden" role="alert">
+    <span id="sync-error-msg">Unable to reach /api/local/status.</span>
+    <button class="btn" type="button" id="btn-retry-sync">Retry</button>
+  </div>
+  <section class="hero-grid" aria-label="Connection and Approval PIN">
+    <div class="hero-main">
+      <div class="watermark" aria-hidden="true">01</div>
+      <div class="hero-head-row">
+        <h1>Control Plane</h1>
+        <span class="tag plain" id="server-name">laca</span>
+      </div>
+      <p class="hero-desc">Paste the active MCP endpoint into Gemini Web Settings under Developer Mode or Connected Apps. Public tunnel requests are blocked from this interface.</p>
+      <div class="field-head">
+        <span>MCP Endpoint URL</span>
+        <span id="endpoint-kind">LOCAL</span>
+      </div>
+      <div class="copy-bar">
+        <code id="mcp-url" class="is-masked">••••••••••••••••••••••••••••••</code>
+        <div class="copy-bar-actions">
+          <button class="icon-btn" type="button" id="btn-toggle-url" aria-label="Show MCP URL" aria-pressed="false" title="Show MCP URL">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+          </button>
+          <button class="btn btn-primary" type="button" id="btn-copy-url">Copy URL</button>
+        </div>
+      </div>
+      <div id="tunnel-action" class="tunnel-note"></div>
+    </div>
+
+    <div class="hero-pin">
+      <div>
+        <div class="pin-label">
+          <span>OAuth 2.1 Approval PIN</span>
+          <span class="mono">6 DIGITS</span>
+        </div>
+        <div class="pin-display">
+          <code id="setup-pin" class="pin-value is-masked">••••••</code>
+          <button class="icon-btn pin-toggle" type="button" id="btn-toggle-pin" aria-label="Show Approval PIN" aria-pressed="false" title="Show Approval PIN">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+          </button>
+        </div>
+        <div class="pin-actions">
+          <button class="btn btn-accent" type="button" id="btn-copy-pin">Copy PIN</button>
+          <button class="btn" type="button" id="btn-rotate-pin">Rotate</button>
+        </div>
+      </div>
+
+      <div class="pin-meta">
+        <div class="kv-inline">
+          <span class="k">Filesystem</span>
+          <span class="tag ok plain">Any directory</span>
+        </div>
+        <div class="kv-inline">
+          <span class="k">Confirmations</span>
+          <span id="confirm-mode" class="tag plain">standard</span>
+        </div>
+        <div class="kv-inline">
+          <span class="k">Default Shell</span>
+          <span id="shell-name" class="mono td-muted">--</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="kpi-strip" aria-label="Live Runtime Counters">
+    <div class="kpi-cell">
+      <div class="kpi-top"><span>Active Tokens</span><span class="kpi-idx">K.01</span></div>
+      <div class="kpi-num" id="kpi-tokens">--</div>
+      <div class="kpi-sub" id="kpi-clients-sub">Loading...</div>
+    </div>
+    <div class="kpi-cell">
+      <div class="kpi-top"><span>Local Skills</span><span class="kpi-idx">K.02</span></div>
+      <div class="kpi-num" id="kpi-skills">--</div>
+      <div class="kpi-sub">Global + project SKILL.md</div>
+    </div>
+    <div class="kpi-cell">
+      <div class="kpi-top"><span>Downstream MCPs</span><span class="kpi-idx">K.03</span></div>
+      <div class="kpi-num" id="kpi-downstream">--</div>
+      <div class="kpi-sub" id="kpi-downstream-sub">Loading...</div>
+    </div>
+    <div class="kpi-cell">
+      <div class="kpi-top"><span>Background Tasks</span><span class="kpi-idx">K.04</span></div>
+      <div class="kpi-num" id="kpi-tasks">--</div>
+      <div class="kpi-sub" id="kpi-tasks-sub">Loading...</div>
+    </div>
+  </section>
+
+  <section class="console-shell" aria-label="Live Telemetry Console">
+    <div class="console-bar">
+      <div class="tabs" role="tablist" aria-label="Telemetry views">
+        <button class="tab-btn" role="tab" type="button" id="tab-events" aria-selected="true" data-tab="events">
+          Events <span class="tab-count" id="count-events">0</span>
+        </button>
+        <button class="tab-btn" role="tab" type="button" id="tab-skills" aria-selected="false" data-tab="skills">
+          Skills <span class="tab-count" id="count-skills">0</span>
+        </button>
+        <button class="tab-btn" role="tab" type="button" id="tab-tasks" aria-selected="false" data-tab="tasks">
+          Tasks &amp; Sessions <span class="tab-count" id="count-tasks">0</span>
+        </button>
+        <button class="tab-btn" role="tab" type="button" id="tab-clients" aria-selected="false" data-tab="clients">
+          OAuth &amp; MCPs <span class="tab-count" id="count-clients">0</span>
+        </button>
+      </div>
+      <div class="console-tools">
+        <label for="search-box" class="sr-only">Filter active tab</label>
+        <input id="search-box" class="search-input" type="search" placeholder="Filter records..." autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="search" />
+      </div>
+    </div>
+
+    <!-- EVENTS TAB -->
+    <div id="panel-events" class="panel-body" role="tabpanel" aria-labelledby="tab-events">
+      <div class="panel-toolbar">
+        <span class="panel-toolbar-note" id="events-note">Polling /api/local/status every 3s</span>
+        <div class="panel-actions">
+          <button class="btn" type="button" id="btn-refresh-now">Refresh Now</button>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <colgroup>
+            <col style="width:12%;" />
+            <col style="width:18%;" />
+            <col style="width:58%;" />
+            <col style="width:12%;" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Kind</th>
+              <th>Summary</th>
+              <th>Latency</th>
+            </tr>
+          </thead>
+          <tbody id="events-body"></tbody>
+        </table>
+      </div>
+      <div id="events-empty" class="empty-state hidden">
+        <strong>No matching events</strong>
+        <span>Connect Gemini Web or clear your filter to view live MCP and OAuth traffic.</span>
+      </div>
+    </div>
+
+    <!-- SKILLS TAB -->
+    <div id="panel-skills" class="panel-body hidden" role="tabpanel" aria-labelledby="tab-skills">
+      <div class="panel-toolbar">
+        <span class="panel-toolbar-note">Showing up to 100 discovered SKILL.md definitions (project skills override global).</span>
+        <div class="panel-actions">
+          <button class="btn" type="button" id="btn-rescan-skills">Rescan Skills</button>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <colgroup>
+            <col style="width:28%;" />
+            <col style="width:14%;" />
+            <col style="width:58%;" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>Skill</th>
+              <th>Source</th>
+              <th>Description</th>
+            </tr>
+          </thead>
+          <tbody id="skills-body"></tbody>
+        </table>
+      </div>
+      <div id="skills-empty" class="empty-state hidden">
+        <strong>No skills found</strong>
+        <span>Add SKILL.md files to a configured skills directory and click Rescan Skills.</span>
+      </div>
+    </div>
+
+    <!-- TASKS & SESSIONS TAB -->
+    <div id="panel-tasks" class="panel-body hidden" role="tabpanel" aria-labelledby="tab-tasks">
+      <div class="split-info">
+        <div class="split-cell">
+          <h3>Active Session Directories</h3>
+          <div id="active-cwds" class="cwd-list"></div>
+        </div>
+        <div class="split-cell">
+          <h3>Default Working Directory</h3>
+          <div id="default-cwd" class="cwd-item">--</div>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <colgroup>
+            <col style="width:18%;" />
+            <col style="width:12%;" />
+            <col style="width:14%;" />
+            <col style="width:46%;" />
+            <col style="width:10%;" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>Task ID</th>
+              <th>Kind</th>
+              <th>Status</th>
+              <th>Description</th>
+              <th>Lines</th>
+            </tr>
+          </thead>
+          <tbody id="tasks-body"></tbody>
+        </table>
+      </div>
+      <div id="tasks-empty" class="empty-state hidden">
+        <strong>No background tasks</strong>
+        <span>Background shell commands, monitors, and async agents appear here while running.</span>
+      </div>
+    </div>
+
+    <!-- OAUTH & DOWNSTREAM MCPS TAB -->
+    <div id="panel-clients" class="panel-body hidden" role="tabpanel" aria-labelledby="tab-clients">
+      <div class="panel-toolbar">
+        <span class="panel-toolbar-note">Downstream MCP servers managed by DownstreamMcpHub.</span>
+        <div class="panel-actions">
+          <button class="btn" type="button" id="btn-refresh-mcps">Refresh MCPs</button>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <colgroup>
+            <col style="width:28%;" />
+            <col style="width:18%;" />
+            <col style="width:12%;" />
+            <col style="width:18%;" />
+            <col style="width:24%;" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>Server</th>
+              <th>Mode</th>
+              <th>Tools</th>
+              <th>Latency</th>
+              <th>State</th>
+            </tr>
+          </thead>
+          <tbody id="downstream-body"></tbody>
+        </table>
+      </div>
+      <div id="downstream-empty" class="empty-state hidden">
+        <strong>No downstream MCP servers configured</strong>
+        <span>Configure external MCP servers in config.toml or your local MCP config files.</span>
+      </div>
+
+      <div class="panel-toolbar" style="border-top: 1px solid var(--line);">
+        <span class="panel-toolbar-note">Registered OAuth 2.1 clients with persistent account access.</span>
+        <div class="panel-actions">
+          <button class="btn btn-danger" type="button" id="btn-revoke-open">Revoke All Tokens</button>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table class="tbl-clients">
+          <colgroup>
+            <col style="width:20%;" />
+            <col style="width:22%;" />
+            <col style="width:16%;" />
+            <col style="width:42%;" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>Client</th>
+              <th>Client ID</th>
+              <th>Auth Method</th>
+              <th>Redirect URIs</th>
+            </tr>
+          </thead>
+          <tbody id="clients-body"></tbody>
+        </table>
+      </div>
+      <div id="clients-empty" class="empty-state hidden">
+        <strong>No registered OAuth clients</strong>
+        <span>Clients registered via RFC 7591 DCR appear here after connecting.</span>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <span>Loopback-only control plane. Blocked on public tunnel ingress.</span>
+  <span id="last-sync">Syncing...</span>
+</footer>
+
+<div id="revoke-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="revoke-title">
+  <div class="modal">
+    <h2 id="revoke-title">Revoke all OAuth tokens?</h2>
+    <p>This immediately invalidates all active tokens and rotates your 6-digit Approval PIN. Connected clients must re-authorize.</p>
+    <div class="modal-actions">
+      <button class="btn" type="button" id="btn-revoke-cancel">Cancel</button>
+      <button class="btn btn-danger" type="button" id="btn-revoke-confirm">Revoke &amp; Rotate</button>
+    </div>
   </div>
 </div>
 
+<div id="inspect-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="inspect-title">
+  <div class="modal" style="max-width:600px;">
+    <h2 id="inspect-title">Details</h2>
+    <pre id="inspect-value" class="inspect-pre"></pre>
+    <div class="modal-actions">
+      <button class="btn" type="button" id="btn-inspect-close">Close</button>
+      <button class="btn btn-primary" type="button" id="btn-inspect-copy">Copy Value</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
 <script>
-async function copyText(id) {
-  const txt = document.getElementById(id).textContent.trim();
-  await navigator.clipboard.writeText(txt);
+let lastData = null;
+let lastRenderKey = '';
+let activeTab = 'events';
+let toastTimer = null;
+let toastRemaining = 0;
+let toastStartedAt = 0;
+let toastPaused = false;
+let lastFocusBeforeModal = null;
+let currentMcpUrl = '';
+let currentPin = '';
+let urlRevealed = false;
+let pinRevealed = false;
+let lastTunnelDetail = '';
+const copyTimers = new WeakMap();
+const numFmt = new Intl.NumberFormat();
+
+const EYE_SHOW_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+const EYE_HIDE_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a21.8 21.8 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a21.8 21.8 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="2" y1="2" x2="22" y2="22"/></svg>';
+
+function renderSecrets() {
+  const urlEl = document.getElementById('mcp-url');
+  const urlBtn = document.getElementById('btn-toggle-url');
+  if (urlRevealed) {
+    urlEl.textContent = currentMcpUrl || 'Waiting for status...';
+    urlEl.classList.remove('is-masked');
+    urlBtn.setAttribute('aria-pressed', 'true');
+    urlBtn.setAttribute('aria-label', 'Hide MCP URL');
+    urlBtn.title = 'Hide MCP URL';
+    urlBtn.innerHTML = EYE_HIDE_SVG;
+  } else {
+    urlEl.textContent = currentMcpUrl ? '••••••••••••••••••••••••••••••' : '••••••••••••••••••••••••••••••';
+    urlEl.classList.add('is-masked');
+    urlBtn.setAttribute('aria-pressed', 'false');
+    urlBtn.setAttribute('aria-label', 'Show MCP URL');
+    urlBtn.title = 'Show MCP URL';
+    urlBtn.innerHTML = EYE_SHOW_SVG;
+  }
+
+  const pinEl = document.getElementById('setup-pin');
+  const pinBtn = document.getElementById('btn-toggle-pin');
+  if (pinRevealed) {
+    pinEl.textContent = currentPin || '------';
+    pinEl.classList.remove('is-masked');
+    pinBtn.setAttribute('aria-pressed', 'true');
+    pinBtn.setAttribute('aria-label', 'Hide Approval PIN');
+    pinBtn.title = 'Hide Approval PIN';
+    pinBtn.innerHTML = EYE_HIDE_SVG;
+  } else {
+    pinEl.textContent = '••••••';
+    pinEl.classList.add('is-masked');
+    pinBtn.setAttribute('aria-pressed', 'false');
+    pinBtn.setAttribute('aria-label', 'Show Approval PIN');
+    pinBtn.title = 'Show Approval PIN';
+    pinBtn.innerHTML = EYE_SHOW_SVG;
+  }
+
+  const act = document.getElementById('tunnel-action');
+  if (act && !act.classList.contains('action')) {
+    act.textContent = urlRevealed
+      ? lastTunnelDetail
+      : lastTunnelDetail.replace(/https?:\/\/\S+/gi, '[hidden]');
+  }
 }
-async function refreshSkills() {
-  await fetch('/api/local/refresh-skills', { method: 'POST' });
-  loadStatus();
+
+function fmtNum(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? numFmt.format(n) : '0';
 }
-async function refreshDownstream() {
-  await fetch('/api/local/downstream/refresh', { method: 'POST' });
-  loadStatus();
+
+function fmtTime(ts) {
+  if (!ts) return '--';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime()) || d.getUTCFullYear() < 2000) return '--';
+  return d.toLocaleTimeString();
 }
-async function rotatePin() {
-  await fetch('/api/local/rotate-pin', { method: 'POST' });
-  loadStatus();
+
+function safeHref(url) {
+  try {
+    const u = new URL(String(url), window.location.origin);
+    return (u.protocol === 'https:' || u.protocol === 'http:') ? u.href : '';
+  } catch (_) {
+    return '';
+  }
 }
-async function revokeAll() {
-  await fetch('/api/local/revoke-all', { method: 'POST' });
-  loadStatus();
+
+function esc(v) {
+  return String(v == null ? '' : v)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
+
+function scheduleToastHide(ms) {
+  clearTimeout(toastTimer);
+  toastRemaining = ms;
+  toastStartedAt = Date.now();
+  if (document.hidden || toastPaused) return;
+  toastTimer = setTimeout(() => {
+    document.getElementById('toast').className = 'toast';
+    toastRemaining = 0;
+  }, ms);
+}
+
+function showToast(msg, isErr) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast show' + (isErr ? ' err' : '');
+  scheduleToastHide(2800);
+}
+
+const toastEl = document.getElementById('toast');
+toastEl.addEventListener('mouseenter', () => {
+  if (!toastRemaining) return;
+  toastPaused = true;
+  clearTimeout(toastTimer);
+  toastRemaining = Math.max(400, toastRemaining - (Date.now() - toastStartedAt));
+});
+toastEl.addEventListener('mouseleave', () => {
+  if (!toastPaused) return;
+  toastPaused = false;
+  if (toastRemaining > 0) scheduleToastHide(toastRemaining);
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (toastRemaining > 0) {
+      clearTimeout(toastTimer);
+      toastRemaining = Math.max(600, toastRemaining - (Date.now() - toastStartedAt));
+    }
+  } else if (toastRemaining > 0 && !toastPaused) {
+    scheduleToastHide(toastRemaining);
+  }
+});
+
+function flashBtnCopied(btn) {
+  if (!btn) return;
+  if (!btn.dataset.label) btn.dataset.label = btn.textContent;
+  btn.textContent = 'Copied';
+  clearTimeout(copyTimers.get(btn));
+  copyTimers.set(btn, setTimeout(() => { btn.textContent = btn.dataset.label; }, 1600));
+}
+
+async function copyRaw(val, label, btn) {
+  const txt = String(val || '').trim();
+  if (!txt || txt === '------' || txt === 'Waiting for status...' || txt === '--') return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(txt);
+    } else {
+      throw new Error('fallback');
+    }
+    flashBtnCopied(btn);
+    showToast(label + ' copied to clipboard.');
+  } catch (_) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = txt;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      if (ok) {
+        flashBtnCopied(btn);
+        showToast(label + ' copied to clipboard.');
+      } else {
+        showToast('Clipboard blocked by browser.', true);
+      }
+    } catch (__) {
+      showToast('Clipboard blocked by browser.', true);
+    }
+  }
+}
+
+async function postAction(url, okMsg, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch(url, { method: 'POST' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    showToast(okMsg);
+    await loadStatus();
+  } catch (err) {
+    showToast('Action failed: ' + err.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function setTab(tab) {
+  activeTab = tab;
+  document.querySelectorAll('.tab-btn').forEach(btn => {
+    const selected = btn.dataset.tab === tab;
+    btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+    btn.setAttribute('tabindex', selected ? '0' : '-1');
+  });
+  ['events', 'skills', 'tasks', 'clients'].forEach(id => {
+    document.getElementById('panel-' + id).classList.toggle('hidden', id !== tab);
+  });
+  if (lastData) renderTables(lastData, true);
+}
+
+function filterQuery() {
+  return (document.getElementById('search-box').value || '').trim().toLowerCase();
+}
+
+function setEmptyState(id, show, hasFilter, defaultTitle, defaultMsg) {
+  const el = document.getElementById(id);
+  el.classList.toggle('hidden', !show);
+  if (!show) return;
+  if (hasFilter) {
+    el.innerHTML = '<strong>No matching records</strong><span>Clear the filter to show all items.</span><div style="margin-top:14px"><button class="btn" type="button" data-clear-filter="1">Clear Filter</button></div>';
+    const btn = el.querySelector('[data-clear-filter]');
+    if (btn) btn.addEventListener('click', () => {
+      const box = document.getElementById('search-box');
+      box.value = '';
+      box.focus();
+      if (lastData) renderTables(lastData, true);
+    });
+  } else {
+    el.innerHTML = '<strong>' + esc(defaultTitle) + '</strong><span>' + esc(defaultMsg) + '</span>';
+  }
+}
+
+function midTrunc(v, maxLen) {
+  const s = String(v == null ? '' : v);
+  if (s.length <= maxLen) return s;
+  const keep = Math.max(4, Math.floor((maxLen - 3) / 2));
+  return s.slice(0, keep) + '...' + s.slice(s.length - keep);
+}
+
+function cellBtn(label, fullVal, displayVal, extraClass) {
+  const full = String(fullVal == null || fullVal === '' ? '--' : fullVal);
+  const shown = String(displayVal == null || displayVal === '' ? full : displayVal);
+  const cls = 'cell-btn' + (extraClass ? ' ' + extraClass : '');
+  return `<button class="${cls}" type="button" data-inspect-label="${esc(label)}" data-inspect-value="${esc(full)}" title="${esc(full)}" dir="auto">${esc(shown)}</button>`;
+}
+
+function renderTables(d, force) {
+  const q = filterQuery();
+  const key = JSON.stringify([activeTab, q, (d.events || []).length, d.events && d.events[0] && d.events[0].timestamp, d.skills_total, (d.tasks || []).length, (d.downstream_status || []).length, (d.oauth_clients || []).length]);
+  if (!force && key === lastRenderKey) return;
+  lastRenderKey = key;
+
+  // Events
+  const allEvents = d.events || [];
+  const events = allEvents.filter(e =>
+    !q ||
+    String(e.kind || '').toLowerCase().includes(q) ||
+    String(e.summary || '').toLowerCase().includes(q)
+  );
+  const shownEvents = events.slice(0, 100);
+  document.getElementById('count-events').textContent = fmtNum(allEvents.length);
+  document.getElementById('events-note').textContent = q
+    ? `Showing ${fmtNum(shownEvents.length)} of ${fmtNum(allEvents.length)} matching events`
+    : (allEvents.length > 100 ? `Showing latest 100 of ${fmtNum(allEvents.length)} events (polling every 3s)` : 'Polling /api/local/status every 3s');
+  const evBody = document.getElementById('events-body');
+  evBody.innerHTML = shownEvents.map(e => {
+    const time = fmtTime(e.timestamp);
+    const lat = e.latency_ms != null ? fmtNum(e.latency_ms) + 'ms' : '--';
+    const cls = e.is_error ? ' class="is-error"' : '';
+    const tagCls = e.is_error ? 'err' : 'plain';
+    return `<tr${cls}>
+      <td class="td-mono td-muted">${esc(time)}</td>
+      <td><span class="tag ${tagCls}" title="${esc(e.kind || 'event')}">${esc(e.kind || 'event')}</span></td>
+      <td>${cellBtn('Event Summary', e.summary || '--')}</td>
+      <td class="td-mono td-muted">${esc(lat)}</td>
+    </tr>`;
+  }).join('');
+  setEmptyState('events-empty', events.length === 0, Boolean(q && allEvents.length > 0), 'No events recorded yet', 'Connect Gemini Web to see live MCP and OAuth requests.');
+
+  // Skills
+  const allSkills = d.skills || [];
+  const skills = allSkills.filter(s =>
+    !q ||
+    String(s.name || '').toLowerCase().includes(q) ||
+    String(s.source || '').toLowerCase().includes(q) ||
+    String(s.description || '').toLowerCase().includes(q)
+  );
+  document.getElementById('count-skills').textContent = fmtNum(d.skills_total || 0);
+  document.getElementById('skills-body').innerHTML = skills.slice(0, 100).map(s =>
+    `<tr>
+      <td class="td-mono">${cellBtn('Skill Name', s.name || '--')}</td>
+      <td><span class="tag plain">${esc(s.source || 'unknown')}</span></td>
+      <td class="td-muted">${cellBtn('Skill Description', s.description || '--')}</td>
+    </tr>`
+  ).join('');
+  setEmptyState('skills-empty', skills.length === 0, Boolean(q && allSkills.length > 0), 'No skills found', 'Add SKILL.md files to a configured skills directory and click Rescan Skills.');
+
+  // Tasks & Sessions
+  const allTasks = d.tasks || [];
+  const tasks = allTasks.filter(t =>
+    !q ||
+    String(t.task_id || '').toLowerCase().includes(q) ||
+    String(t.kind || '').toLowerCase().includes(q) ||
+    String(t.status || '').toLowerCase().includes(q) ||
+    String(t.description || '').toLowerCase().includes(q)
+  );
+  document.getElementById('count-tasks').textContent = fmtNum(allTasks.length);
+  document.getElementById('default-cwd').textContent = d.default_cwd || '--';
+  const cwds = (d.active_cwds && d.active_cwds.length) ? d.active_cwds : [d.default_cwd || '--'];
+  document.getElementById('active-cwds').innerHTML = cwds.map(w => `<div class="cwd-item" dir="auto">${esc(w)}</div>`).join('');
+  document.getElementById('tasks-body').innerHTML = tasks.slice(0, 100).map(t => {
+    const st = String(t.status || '').toLowerCase();
+    const stCls = st === 'completed' || st === 'done' ? 'ok' : (st === 'failed' || st === 'cancelled' ? 'err' : 'accent');
+    return `<tr>
+      <td class="td-mono">${cellBtn('Task ID', t.task_id || '--', midTrunc(t.task_id || '--', 20))}</td>
+      <td><span class="tag plain">${esc(t.kind || 'task')}</span></td>
+      <td><span class="tag ${stCls}">${esc(t.status || 'unknown')}</span></td>
+      <td>${cellBtn('Task Description', t.description || '--')}</td>
+      <td class="td-mono td-muted">${esc(fmtNum(t.total_lines))}</td>
+    </tr>`;
+  }).join('');
+  setEmptyState('tasks-empty', tasks.length === 0, Boolean(q && allTasks.length > 0), 'No background tasks', 'Background shell commands, monitors, and async agents appear here while running.');
+
+  // Downstream MCPs + OAuth Clients
+  const allDs = d.downstream_status || [];
+  const ds = allDs.filter(s =>
+    !q ||
+    String(s.name || '').toLowerCase().includes(q) ||
+    String(s.state || '').toLowerCase().includes(q) ||
+    String(s.launch_mode || '').toLowerCase().includes(q)
+  );
+  document.getElementById('downstream-body').innerHTML = ds.map(s => {
+    const cls = s.state === 'ready' ? 'ok' : (s.state === 'error' ? 'err' : (s.state === 'warming' ? 'warn' : 'plain'));
+    const lat = s.last_latency_ms != null ? fmtNum(s.last_latency_ms) + 'ms' : '--';
+    const detail = s.last_error ? `${s.name}\nState: ${s.state}\nError: ${s.last_error}` : s.name;
+    return `<tr>
+      <td class="td-mono">${cellBtn('Downstream MCP', detail, s.name || '--')}</td>
+      <td class="td-mono td-muted">${esc(s.launch_mode || '--')}</td>
+      <td class="td-mono">${esc(fmtNum(s.cached_tools))}</td>
+      <td class="td-mono td-muted">${esc(lat)}</td>
+      <td><span class="tag ${cls}">${esc(s.state || 'unknown')}</span></td>
+    </tr>`;
+  }).join('');
+  setEmptyState('downstream-empty', ds.length === 0, Boolean(q && allDs.length > 0), 'No downstream MCP servers configured', 'Configure external MCP servers in config.toml or your local MCP config files.');
+
+  const allClients = d.oauth_clients || [];
+  const clients = allClients.filter(c => {
+    if (!q) return true;
+    const uris = Array.isArray(c.redirect_uris) ? c.redirect_uris.join(' ') : '';
+    return String(c.client_name || '').toLowerCase().includes(q) ||
+      String(c.client_id || '').toLowerCase().includes(q) ||
+      String(c.token_endpoint_auth_method || '').toLowerCase().includes(q) ||
+      uris.toLowerCase().includes(q);
+  });
+  document.getElementById('count-clients').textContent = fmtNum(allClients.length);
+  document.getElementById('clients-body').innerHTML = clients.map(c => {
+    const uriList = Array.isArray(c.redirect_uris) ? c.redirect_uris : [];
+    const urisFull = uriList.join('\n') || '--';
+    const urisPreview = uriList.length ? (uriList.length > 1 ? `${uriList[0]} (+${uriList.length - 1})` : uriList[0]) : '--';
+    const cid = c.client_id || '--';
+    return `<tr>
+      <td>${cellBtn('Client Name', c.client_name || 'Unnamed client')}</td>
+      <td class="td-mono td-muted">${cellBtn('Client ID', cid, midTrunc(cid, 22))}</td>
+      <td class="td-mono td-muted" title="${esc(c.token_endpoint_auth_method || '--')}">${esc(c.token_endpoint_auth_method || '--')}</td>
+      <td class="td-mono td-muted">${cellBtn('Redirect URIs', urisFull, urisPreview)}</td>
+    </tr>`;
+  }).join('');
+  setEmptyState('clients-empty', clients.length === 0, Boolean(q && allClients.length > 0), 'No registered OAuth clients', 'Clients registered via RFC 7591 DCR appear here after connecting.');
+}
+
 async function loadStatus() {
   try {
     const r = await fetch('/api/local/status');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
     const d = await r.json();
-    const badge = document.getElementById('tunnel-badge');
-    badge.textContent = `${d.tunnel.provider}: ${d.tunnel.state}`;
-    badge.className = 'badge ' + (d.tunnel.state === 'running' ? 'ok' : (d.tunnel.state.startsWith('needs_') ? 'warn' : ''));
+    lastData = d;
 
-    document.getElementById('mcp-url').textContent = d.tunnel.mcp_url || d.local_url;
-    document.getElementById('setup-pin').textContent = d.setup_pin;
-    document.getElementById('skills-count').textContent = d.skills_total;
-    document.getElementById('tokens-count').textContent = d.active_tokens;
-    document.getElementById('downstream').textContent = d.downstream_servers.length ? `${d.downstream_servers.length} configured` : 'none';
-    const dsEl = document.getElementById('downstream-list');
-    if (d.downstream_status && d.downstream_status.length) {
-      dsEl.innerHTML = d.downstream_status.map(s => {
-        const cls = s.state === 'ready' ? 'ok' : (s.state === 'warming' || s.state === 'error' ? 'warn' : '');
-        const lat = s.last_latency_ms != null ? `${s.last_latency_ms}ms` : '';
-        const err = s.last_error ? ` title="${String(s.last_error).replace(/"/g, '&quot;')}"` : '';
-        return `<div class="row"${err}><span><code>${s.name}</code> <span class="muted">(${s.launch_mode}, ${s.cached_tools} tools${lat ? ', ' + lat : ''})</span></span><span class="badge ${cls}">${s.state}</span></div>`;
-      }).join('');
-    } else {
-      dsEl.innerHTML = '';
-    }
+    document.getElementById('sync-error').classList.add('hidden');
+    document.getElementById('meta-version').textContent = 'V' + (d.version || '--');
+    const srv = document.getElementById('server-name');
+    srv.textContent = d.server_name || 'laca';
+    srv.title = d.server_name || 'laca';
+
+    const t = d.tunnel || { provider: 'none', state: 'unknown' };
+    const badge = document.getElementById('tunnel-badge');
+    const badgeTxt = `${t.provider}: ${t.state}`;
+    badge.textContent = badgeTxt;
+    badge.title = badgeTxt;
+    badge.className = 'tag ' + (t.state === 'running' ? 'ok' : (String(t.state).startsWith('needs_') ? 'warn' : (t.state === 'error' ? 'err' : '')));
+
+    const isPublic = Boolean(t.mcp_url && t.state === 'running');
+    document.getElementById('endpoint-kind').textContent = isPublic ? 'PUBLIC HTTPS TUNNEL' : 'LOCAL ONLY';
+    currentMcpUrl = isPublic ? t.mcp_url : (d.local_url || t.mcp_url || '');
+    currentPin = d.setup_pin || '';
+    renderSecrets();
+    document.getElementById('shell-name').textContent = d.shell || '--';
 
     const cm = document.getElementById('confirm-mode');
-    cm.textContent = d.trust_annotations ? 'relaxed (auto-run)' : 'standard';
-    cm.className = 'badge ' + (d.trust_annotations ? 'warn' : 'ok');
+    cm.textContent = d.trust_annotations ? 'relaxed' : 'standard';
+    cm.className = 'tag plain ' + (d.trust_annotations ? 'warn' : 'ok');
 
     const act = document.getElementById('tunnel-action');
-    if (d.tunnel.auth_url) {
-      act.innerHTML = `Action required: <a href="${d.tunnel.auth_url}" target="_blank" rel="noreferrer">Sign in to Tailscale</a>`;
-    } else if (d.tunnel.funnel_enable_url) {
-      act.innerHTML = `Action required: <a href="${d.tunnel.funnel_enable_url}" target="_blank" rel="noreferrer">Enable Tailscale Funnel</a>`;
+    const authHref = t.auth_url ? safeHref(t.auth_url) : '';
+    const funnelHref = t.funnel_enable_url ? safeHref(t.funnel_enable_url) : '';
+    lastTunnelDetail = t.detail || '';
+    if (authHref) {
+      act.className = 'tunnel-note action';
+      act.innerHTML = `Action required: <a href="${esc(authHref)}" target="_blank" rel="noreferrer">Sign in to Tailscale</a>`;
+    } else if (funnelHref) {
+      act.className = 'tunnel-note action';
+      act.innerHTML = `Action required: <a href="${esc(funnelHref)}" target="_blank" rel="noreferrer">Enable Tailscale Funnel</a>`;
     } else {
-      act.textContent = d.tunnel.detail || '';
+      act.className = 'tunnel-note';
+      act.textContent = urlRevealed
+        ? lastTunnelDetail
+        : lastTunnelDetail.replace(/https?:\/\/\S+/gi, '[hidden]');
     }
 
-    const cwds = (d.active_cwds && d.active_cwds.length) ? d.active_cwds : [d.default_cwd];
-    document.getElementById('active-cwds').innerHTML = cwds
-      .map(w => `<div class="row"><code>${w}</code></div>`).join('');
+    // KPI strip
+    const clientsCount = (d.oauth_clients || []).length;
+    const dsList = d.downstream_status || [];
+    const dsReady = dsList.filter(s => s.state === 'ready').length;
+    const taskList = d.tasks || [];
+    const taskRunning = taskList.filter(x => String(x.status).toLowerCase() === 'running').length;
 
-    document.getElementById('events').innerHTML = d.events.length
-      ? d.events.slice(0, 40).map(e =>
-          `<div class="row"><span><strong>${e.kind}</strong> ${e.summary}</span><span class="muted">${e.latency_ms != null ? e.latency_ms + 'ms ' : ''}${new Date(e.timestamp).toLocaleTimeString()}</span></div>`
-        ).join('')
-      : '<div class="muted">No MCP requests yet. Connect Gemini Web to see real-time tool calls.</div>';
+    document.getElementById('kpi-tokens').textContent = fmtNum(d.active_tokens);
+    document.getElementById('kpi-clients-sub').textContent = fmtNum(clientsCount) + (clientsCount === 1 ? ' registered client' : ' registered clients');
+    document.getElementById('kpi-skills').textContent = fmtNum(d.skills_total);
+    document.getElementById('kpi-downstream').textContent = fmtNum((d.downstream_servers || []).length);
+    document.getElementById('kpi-downstream-sub').textContent = fmtNum(dsReady) + ' ready';
+    document.getElementById('kpi-tasks').textContent = fmtNum(taskList.length);
+    document.getElementById('kpi-tasks-sub').textContent = fmtNum(taskRunning) + ' running';
+
+    document.getElementById('last-sync').textContent = 'Synced ' + new Date().toLocaleTimeString();
+    renderTables(d, false);
   } catch (err) {
-    console.error(err);
+    document.getElementById('last-sync').textContent = 'Sync error';
+    const banner = document.getElementById('sync-error');
+    document.getElementById('sync-error-msg').textContent = 'Unable to reach /api/local/status (' + err.message + ').';
+    banner.classList.remove('hidden');
   }
 }
+
+document.getElementById('btn-toggle-url').addEventListener('click', () => { urlRevealed = !urlRevealed; renderSecrets(); });
+document.getElementById('btn-toggle-pin').addEventListener('click', () => { pinRevealed = !pinRevealed; renderSecrets(); });
+document.getElementById('btn-copy-url').addEventListener('click', (e) => copyRaw(currentMcpUrl, 'MCP URL', e.currentTarget));
+document.getElementById('btn-copy-pin').addEventListener('click', (e) => copyRaw(currentPin, 'Approval PIN', e.currentTarget));
+document.getElementById('btn-rotate-pin').addEventListener('click', (e) => postAction('/api/local/rotate-pin', 'Approval PIN rotated.', e.currentTarget));
+document.getElementById('btn-rescan-skills').addEventListener('click', (e) => postAction('/api/local/refresh-skills', 'Skills rescanned.', e.currentTarget));
+document.getElementById('btn-refresh-mcps').addEventListener('click', (e) => postAction('/api/local/downstream/refresh', 'Downstream MCPs refreshed.', e.currentTarget));
+document.getElementById('btn-refresh-now').addEventListener('click', () => loadStatus());
+document.getElementById('btn-retry-sync').addEventListener('click', () => loadStatus());
+document.getElementById('search-box').addEventListener('input', () => { if (lastData) renderTables(lastData, true); });
+
+const tabButtons = Array.from(document.querySelectorAll('.tab-btn'));
+tabButtons.forEach((btn, idx) => {
+  btn.setAttribute('tabindex', btn.getAttribute('aria-selected') === 'true' ? '0' : '-1');
+  btn.addEventListener('click', () => setTab(btn.dataset.tab));
+  btn.addEventListener('keydown', (e) => {
+    let next = -1;
+    if (e.key === 'ArrowRight') next = (idx + 1) % tabButtons.length;
+    else if (e.key === 'ArrowLeft') next = (idx - 1 + tabButtons.length) % tabButtons.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = tabButtons.length - 1;
+    if (next >= 0) {
+      e.preventDefault();
+      setTab(tabButtons[next].dataset.tab);
+      tabButtons[next].focus();
+    }
+  });
+});
+
+const modal = document.getElementById('revoke-modal');
+function openModal() {
+  lastFocusBeforeModal = document.activeElement;
+  document.body.style.overflow = 'hidden';
+  modal.classList.add('open');
+  document.getElementById('btn-revoke-cancel').focus();
+}
+function closeModal() {
+  modal.classList.remove('open');
+  document.body.style.overflow = '';
+  if (lastFocusBeforeModal && typeof lastFocusBeforeModal.focus === 'function') {
+    lastFocusBeforeModal.focus();
+  }
+}
+document.getElementById('btn-revoke-open').addEventListener('click', openModal);
+document.getElementById('btn-revoke-cancel').addEventListener('click', closeModal);
+modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
+const inspectModal = document.getElementById('inspect-modal');
+let inspectValue = '';
+function openInspect(label, value) {
+  lastFocusBeforeModal = document.activeElement;
+  inspectValue = String(value == null ? '' : value);
+  document.getElementById('inspect-title').textContent = label || 'Details';
+  document.getElementById('inspect-value').textContent = inspectValue;
+  document.body.style.overflow = 'hidden';
+  inspectModal.classList.add('open');
+  document.getElementById('btn-inspect-copy').focus();
+}
+function closeInspect() {
+  inspectModal.classList.remove('open');
+  document.body.style.overflow = '';
+  if (lastFocusBeforeModal && typeof lastFocusBeforeModal.focus === 'function') {
+    lastFocusBeforeModal.focus();
+  }
+}
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-inspect-value]');
+  if (!btn) return;
+  openInspect(btn.dataset.inspectLabel || 'Details', btn.dataset.inspectValue || '');
+});
+document.getElementById('btn-inspect-close').addEventListener('click', closeInspect);
+document.getElementById('btn-inspect-copy').addEventListener('click', (e) => copyRaw(inspectValue, 'Value', e.currentTarget));
+inspectModal.addEventListener('click', (e) => { if (e.target === inspectModal) closeInspect(); });
+
+document.addEventListener('keydown', (e) => {
+  if (inspectModal.classList.contains('open')) {
+    if (e.key === 'Escape') { closeInspect(); return; }
+    if (e.key === 'Tab') {
+      const closeBtn = document.getElementById('btn-inspect-close');
+      const copyBtn = document.getElementById('btn-inspect-copy');
+      if (e.shiftKey && document.activeElement === closeBtn) { e.preventDefault(); copyBtn.focus(); }
+      else if (!e.shiftKey && document.activeElement === copyBtn) { e.preventDefault(); closeBtn.focus(); }
+    }
+    return;
+  }
+  if (!modal.classList.contains('open')) return;
+  if (e.key === 'Escape') { closeModal(); return; }
+  if (e.key === 'Tab') {
+    const cancel = document.getElementById('btn-revoke-cancel');
+    const confirm = document.getElementById('btn-revoke-confirm');
+    if (e.shiftKey && document.activeElement === cancel) { e.preventDefault(); confirm.focus(); }
+    else if (!e.shiftKey && document.activeElement === confirm) { e.preventDefault(); cancel.focus(); }
+  }
+});
+document.getElementById('btn-revoke-confirm').addEventListener('click', async (e) => {
+  const btn = e.currentTarget;
+  closeModal();
+  await postAction('/api/local/revoke-all', 'All tokens revoked and PIN rotated.', btn);
+});
+
 loadStatus();
 setInterval(loadStatus, 3000);
 </script>
 </body>
 </html>
-"#;
+"##;
