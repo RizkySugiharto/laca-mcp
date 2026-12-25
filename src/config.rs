@@ -39,6 +39,8 @@ pub struct SecurityConfig {
     pub block_destructive_shell: bool,
     /// Require prior Read before Edit or overwriting an existing file with Write
     pub require_read_before_edit: bool,
+    /// Optional extra OAuth 2.1 redirect URIs or prefixes (exact HTTPS URLs, HTTPS path prefixes ending with `/`, or loopback port prefixes).
+    pub extra_oauth_redirect_prefixes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +189,7 @@ impl Default for SecurityConfig {
             trust_annotations: false,
             block_destructive_shell: true,
             require_read_before_edit: true,
+            extra_oauth_redirect_prefixes: Vec::new(),
         }
     }
 }

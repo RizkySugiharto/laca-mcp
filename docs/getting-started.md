@@ -7,7 +7,7 @@ Install `laca` as a single standalone binary (no Rust toolchain required), compl
 ## Prerequisites
 
 - **OS**: Windows (x64 / ARM64), macOS (Apple Silicon / Intel), or Linux (x64 / ARM64).
-- **For Gemini Web**: A free [Tailscale](https://tailscale.com) account (recommended for a stable `https://<node>.ts.net/mcp` URL) **or** no account at all using Cloudflare Quick Tunnel.
+- **For Gemini Web or ChatGPT Web**: A free [Tailscale](https://tailscale.com) account (recommended for a stable `https://<node>.ts.net/mcp` URL) **or** no account at all using Cloudflare Quick Tunnel.
 - **Optional for `Agent` subagents**: Local `9router` (`localhost:20128`), Ollama (`localhost:11434`), `GEMINI_API_KEY` / `OPENAI_API_KEY`, or `agy` / `openclaude` on `PATH`.
 
 ---
@@ -129,5 +129,6 @@ laca autostart status
 ## Next Steps
 
 - Connect Gemini Web in 1 minute: [Gemini Web Setup Guide](gemini-web-setup.md)
+- Connect ChatGPT Web in 1 minute: [ChatGPT Web Setup Guide](chatgpt-web-setup.md)
 - Connect Antigravity CLI / OpenClaude / Claude Code via stdio: [Configuration & CLI Reference](configuration.md#local-stdio-mode)
 - Explore all 13 tools: [13-Tool Hybrid Batch Harness Reference](tools-reference.md)

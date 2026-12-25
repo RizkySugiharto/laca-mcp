@@ -10,7 +10,13 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Official Google Account Linking & local dev OAuth redirect allowlist (from Connected Apps OAuth 2.1 guide).
+/// Built-in exact OAuth redirect URIs (ChatGPT Web stable & apps-manage callbacks).
+const ALLOWED_REDIRECT_EXACT: &[&str] = &[
+    "https://chatgpt.com/connector_platform_oauth_redirect",
+    "https://platform.openai.com/apps-manage/oauth",
+];
+
+/// Built-in OAuth redirect URL prefixes (Google Account Linking, ChatGPT Web per-connector callbacks, and local loopback).
 const ALLOWED_REDIRECT_PREFIXES: &[&str] = &[
     "https://oauth-redirect.googleusercontent.com/r/",
     "https://oauth-redirect-sandbox.googleusercontent.com/r/",
@@ -18,6 +24,23 @@ const ALLOWED_REDIRECT_PREFIXES: &[&str] = &[
     "https://oauth-redirect.googleusercontent.com/a/",
     "https://oauth-redirect-sandbox.googleusercontent.com/a/",
     "https://oauth-redirect-test.googleusercontent.com/a/",
+    "https://chatgpt.com/connector/oauth/",
+    "http://127.0.0.1:",
+    "http://localhost:",
+    "https://127.0.0.1:",
+    "https://localhost:",
+];
+
+/// Default redirect URIs/prefixes assigned to `laca-static-client` (backfilled on load).
+const STATIC_CLIENT_DEFAULT_REDIRECTS: &[&str] = &[
+    "https://oauth-redirect.googleusercontent.com/r/",
+    "https://chatgpt.com/connector/oauth/",
+    "https://chatgpt.com/connector_platform_oauth_redirect",
+    "https://platform.openai.com/apps-manage/oauth",
+    "http://127.0.0.1:",
+];
+
+const LOOPBACK_PORT_PREFIXES: &[&str] = &[
     "http://127.0.0.1:",
     "http://localhost:",
     "https://127.0.0.1:",
@@ -64,7 +87,7 @@ struct OAuthDiskState {
 }
 
 /// Built-in OAuth 2.1 + PKCE (S256) + Dynamic Client Registration (RFC 7591) server
-/// tailored for Gemini Web Connected Apps (non-rotating persistent refresh tokens).
+/// supporting remote MCP clients (Gemini Web, ChatGPT Web) with non-rotating persistent refresh tokens.
 pub struct OAuthStore {
     path: PathBuf,
     state: RwLock<OAuthDiskState>,
@@ -85,23 +108,23 @@ impl OAuthStore {
         if disk.setup_pin.is_empty() {
             disk.setup_pin = generate_pin();
         }
-        // Ensure a default static client exists for users who prefer Additional Settings -> Client ID/Secret.
-        if !disk.clients.contains_key("laca-static-client") {
-            let secret = random_token(24);
-            disk.clients.insert(
-                "laca-static-client".to_string(),
-                RegisteredClient {
-                    client_id: "laca-static-client".to_string(),
-                    client_secret: Some(secret),
-                    client_name: "LACA Static OAuth Client".to_string(),
-                    redirect_uris: vec![
-                        "https://oauth-redirect.googleusercontent.com/r/".to_string(),
-                        "http://127.0.0.1:".to_string(),
-                    ],
-                    token_endpoint_auth_method: "client_secret_post".to_string(),
-                    created_at: Utc::now(),
-                },
-            );
+        // Ensure a default static client exists for users who prefer manual Client ID/Secret entry,
+        // and backfill new default redirect URIs for existing oauth_state.json files without rotating tokens or PIN.
+        let static_client = disk
+            .clients
+            .entry("laca-static-client".to_string())
+            .or_insert_with(|| RegisteredClient {
+                client_id: "laca-static-client".to_string(),
+                client_secret: Some(random_token(24)),
+                client_name: "LACA Static OAuth Client".to_string(),
+                redirect_uris: Vec::new(),
+                token_endpoint_auth_method: "client_secret_post".to_string(),
+                created_at: Utc::now(),
+            });
+        for default_uri in STATIC_CLIENT_DEFAULT_REDIRECTS {
+            if !static_client.redirect_uris.iter().any(|u| u == default_uri) {
+                static_client.redirect_uris.push((*default_uri).to_string());
+            }
         }
 
         let store = Self {
@@ -168,21 +191,28 @@ impl OAuthStore {
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
+            "authorization_response_iss_parameter_supported": true,
             "scopes_supported": ["mcp"]
         })
     }
 
     /// RFC 7591 Dynamic Client Registration (`POST /oauth/register`).
     pub fn register_client(&self, req: DcrRequest) -> Result<DcrResponse> {
+        self.register_client_with_extras(req, &[])
+    }
+
+    /// RFC 7591 Dynamic Client Registration with optional user-configured extra redirect rules.
+    pub fn register_client_with_extras(
+        &self,
+        req: DcrRequest,
+        extra_redirect_prefixes: &[String],
+    ) -> Result<DcrResponse> {
         if req.redirect_uris.is_empty() {
             bail!("redirect_uris must contain at least one allowed redirect URI");
         }
         for uri in &req.redirect_uris {
-            if !is_allowed_redirect_uri(uri) {
-                bail!(
-                    "redirect_uri '{}' is not in the Google Account Linking or loopback allowlist",
-                    uri
-                );
+            if !is_allowed_redirect_uri_with_extras(uri, extra_redirect_prefixes) {
+                bail!("redirect_uri '{}' is not in the allowed OAuth redirect list", uri);
             }
         }
         let auth_method = req
@@ -196,7 +226,7 @@ impl OAuthStore {
         };
         let client_name = req
             .client_name
-            .unwrap_or_else(|| "Gemini Connected App".to_string());
+            .unwrap_or_else(|| "MCP OAuth Client".to_string());
         let record = RegisteredClient {
             client_id: client_id.clone(),
             client_secret: client_secret.clone(),
@@ -219,22 +249,39 @@ impl OAuthStore {
         })
     }
 
-    pub fn validate_authorize_request(&self, client_id: &str, redirect_uri: &str) -> Result<RegisteredClient> {
+    pub fn validate_authorize_request(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+    ) -> Result<RegisteredClient> {
+        self.validate_authorize_request_with_extras(client_id, redirect_uri, &[])
+    }
+
+    pub fn validate_authorize_request_with_extras(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        extra_redirect_prefixes: &[String],
+    ) -> Result<RegisteredClient> {
         let st = self.state.read();
         let client = st
             .clients
             .get(client_id)
             .cloned()
             .with_context(|| format!("unknown client_id '{client_id}'"))?;
-        if !is_allowed_redirect_uri(redirect_uri) {
+        if !is_allowed_redirect_uri_with_extras(redirect_uri, extra_redirect_prefixes) {
             bail!("redirect_uri '{}' is not allowed", redirect_uri);
         }
         let matches_registered = client.redirect_uris.iter().any(|reg| {
             reg == redirect_uri
-                || (client.client_id == "laca-static-client" && redirect_uri.starts_with(reg))
+                || (client.client_id == "laca-static-client"
+                    && matches_redirect_rule(redirect_uri, reg))
         });
         if !matches_registered {
-            bail!("redirect_uri '{}' does not match registered URIs for client", redirect_uri);
+            bail!(
+                "redirect_uri '{}' does not match registered URIs for client",
+                redirect_uri
+            );
         }
         Ok(client)
     }
@@ -249,11 +296,37 @@ impl OAuthStore {
         code_challenge_method: Option<String>,
         scope: Option<String>,
     ) -> Result<String> {
+        self.approve_and_issue_code_with_extras(
+            pin,
+            client_id,
+            redirect_uri,
+            code_challenge,
+            code_challenge_method,
+            scope,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn approve_and_issue_code_with_extras(
+        &self,
+        pin: &str,
+        client_id: &str,
+        redirect_uri: &str,
+        code_challenge: Option<String>,
+        code_challenge_method: Option<String>,
+        scope: Option<String>,
+        extra_redirect_prefixes: &[String],
+    ) -> Result<String> {
         let expected = self.setup_pin();
         if !ct_eq(pin.trim(), &expected) {
             bail!("invalid approval PIN");
         }
-        self.validate_authorize_request(client_id, redirect_uri)?;
+        self.validate_authorize_request_with_extras(
+            client_id,
+            redirect_uri,
+            extra_redirect_prefixes,
+        )?;
 
         if let Some(ref method) = code_challenge_method
             && method != "S256"
@@ -491,7 +564,130 @@ impl OAuthStore {
 }
 
 pub fn is_allowed_redirect_uri(uri: &str) -> bool {
-    ALLOWED_REDIRECT_PREFIXES.iter().any(|p| uri.starts_with(p))
+    is_allowed_redirect_uri_with_extras(uri, &[])
+}
+
+pub fn is_allowed_redirect_uri_with_extras(uri: &str, extras: &[String]) -> bool {
+    if ALLOWED_REDIRECT_EXACT
+        .iter()
+        .chain(ALLOWED_REDIRECT_PREFIXES.iter())
+        .any(|rule| matches_redirect_rule(uri, rule))
+    {
+        return true;
+    }
+    extras
+        .iter()
+        .filter(|entry| is_valid_extra_redirect_entry(entry))
+        .any(|entry| matches_redirect_rule(uri, entry.trim()))
+}
+
+/// Validates a user-configured `security.extra_oauth_redirect_prefixes` entry.
+/// Rejects wildcards, credentials, bare origins/schemes, query/fragment, dot traversal,
+/// and non-HTTPS non-loopback entries.
+pub fn is_valid_extra_redirect_entry(raw: &str) -> bool {
+    let entry = raw.trim();
+    if entry.is_empty()
+        || entry.chars().any(char::is_whitespace)
+        || entry.contains('*')
+        || has_unsafe_path_tokens(entry)
+    {
+        return false;
+    }
+    if LOOPBACK_PORT_PREFIXES.contains(&entry) {
+        return true;
+    }
+    let Ok(url) = url::Url::parse(entry) else {
+        return false;
+    };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.is_empty() {
+        return false;
+    }
+    let is_loopback = host == "127.0.0.1" || host == "localhost";
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        _ => return false,
+    }
+    url.path().len() > 1 && url.path() != "/"
+}
+
+fn has_unsafe_path_tokens(raw: &str) -> bool {
+    let before_query = raw.split(['?', '#']).next().unwrap_or(raw);
+    let lower = before_query.to_ascii_lowercase();
+    if before_query.contains('\\')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains('@')
+    {
+        return true;
+    }
+    let path = match before_query.find("://").and_then(|i| {
+        let rest = &before_query[i + 3..];
+        rest.find('/').map(|j| &rest[j..])
+    }) {
+        Some(p) => p,
+        None => return false,
+    };
+    path.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+fn matches_redirect_rule(uri: &str, rule: &str) -> bool {
+    if uri.is_empty() || uri.chars().any(char::is_whitespace) || has_unsafe_path_tokens(uri) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return false;
+    };
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    if LOOPBACK_PORT_PREFIXES.contains(&rule) {
+        if !uri.starts_with(rule) || parsed.port().is_none() {
+            return false;
+        }
+        let expected_scheme = if rule.starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        };
+        let expected_host = if rule.contains("127.0.0.1") {
+            "127.0.0.1"
+        } else {
+            "localhost"
+        };
+        return parsed.scheme() == expected_scheme && parsed.host_str() == Some(expected_host);
+    }
+    let Ok(rule_url) = url::Url::parse(rule) else {
+        return false;
+    };
+    if parsed.scheme() != rule_url.scheme()
+        || parsed.host_str() != rule_url.host_str()
+        || parsed.port_or_known_default() != rule_url.port_or_known_default()
+    {
+        return false;
+    }
+    if rule.ends_with('/') {
+        let prefix = rule_url.path();
+        let path = parsed.path();
+        path.starts_with(prefix) && path.len() > prefix.len()
+    } else {
+        uri == rule
+    }
 }
 
 fn random_token(num_bytes: usize) -> String {
@@ -621,5 +817,124 @@ mod tests {
         assert_eq!(tok2.refresh_token.as_deref(), Some(rt1.as_str()));
         assert!(store.verify_bearer(&tok2.access_token));
         assert!(!store.verify_bearer(&tok.access_token));
+    }
+
+    #[test]
+    fn redirect_allowlist_chatgpt_google_loopback_and_strict_rejections() {
+        // Allowed built-ins
+        assert!(is_allowed_redirect_uri("https://chatgpt.com/connector/oauth/OL36hdm0vMC7"));
+        assert!(is_allowed_redirect_uri("https://chatgpt.com/connector_platform_oauth_redirect"));
+        assert!(is_allowed_redirect_uri("https://platform.openai.com/apps-manage/oauth"));
+        assert!(is_allowed_redirect_uri("https://oauth-redirect.googleusercontent.com/r/my-proj"));
+        assert!(is_allowed_redirect_uri("http://127.0.0.1:4321/callback"));
+        assert!(is_allowed_redirect_uri("https://localhost:8443/cb"));
+
+        // Rejected unsafe/non-matching URIs
+        assert!(!is_allowed_redirect_uri("https://chatgpt.com/connector/oauth/"));
+        assert!(!is_allowed_redirect_uri("https://chatgpt.com/connector_platform_oauth_redirect.evil"));
+        assert!(!is_allowed_redirect_uri("https://chatgpt.com/connector_platform_oauth_redirect/extra"));
+        assert!(!is_allowed_redirect_uri("https://chatgpt.com/connector/oauth/../../evil"));
+        assert!(!is_allowed_redirect_uri("https://chatgpt.com/connector/oauth/%2e%2e/evil"));
+        assert!(!is_allowed_redirect_uri("https://chatgpt.com/connector/oauth/abc?next=evil"));
+        assert!(!is_allowed_redirect_uri("https://chatgpt.com/connector/oauth/abc#frag"));
+        assert!(!is_allowed_redirect_uri("https://user@chatgpt.com/connector/oauth/abc"));
+        assert!(!is_allowed_redirect_uri("https://chatgpt.com.evil.com/connector/oauth/abc"));
+        assert!(!is_allowed_redirect_uri("http://chatgpt.com/connector/oauth/abc"));
+        assert!(!is_allowed_redirect_uri("http://127.0.0.1/callback"));
+        assert!(!is_allowed_redirect_uri("https://evil.example/oauth/callback"));
+    }
+
+    #[test]
+    fn extra_oauth_redirect_entries_validation_and_matching() {
+        let extras = vec![
+            "https://custom.example/oauth/callback".to_string(),
+            "https://custom.example/oauth/dynamic/".to_string(),
+            // Invalid entries that must be ignored
+            "*".to_string(),
+            "https://*/oauth/cb".to_string(),
+            "https://bare.example".to_string(),
+            "https://bare.example/".to_string(),
+            "http://insecure.example/oauth/cb".to_string(),
+            "https://user:pass@custom.example/cb".to_string(),
+            "https://custom.example/oauth/../cb".to_string(),
+            "https://custom.example/oauth/cb?foo=1".to_string(),
+        ];
+        assert!(is_valid_extra_redirect_entry(&extras[0]));
+        assert!(is_valid_extra_redirect_entry(&extras[1]));
+        for bad in &extras[2..] {
+            assert!(!is_valid_extra_redirect_entry(bad), "expected invalid: {bad}");
+        }
+
+        assert!(is_allowed_redirect_uri_with_extras("https://custom.example/oauth/callback", &extras));
+        assert!(is_allowed_redirect_uri_with_extras("https://custom.example/oauth/dynamic/abc", &extras));
+        assert!(!is_allowed_redirect_uri_with_extras("https://custom.example/oauth/callback2", &extras));
+        assert!(!is_allowed_redirect_uri_with_extras("https://custom.example/oauth/dynamic/", &extras));
+        assert!(!is_allowed_redirect_uri_with_extras("http://insecure.example/oauth/cb", &extras));
+        assert!(!is_allowed_redirect_uri_with_extras("https://bare.example/anything", &extras));
+    }
+
+    #[test]
+    fn static_client_backfills_chatgpt_redirects_without_rotating_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy_json = serde_json::json!({
+            "setup_pin": "654321",
+            "clients": {
+                "laca-static-client": {
+                    "client_id": "laca-static-client",
+                    "client_secret": "existing-secret-123",
+                    "client_name": "LACA Static OAuth Client",
+                    "redirect_uris": [
+                        "https://oauth-redirect.googleusercontent.com/r/",
+                        "http://127.0.0.1:"
+                    ],
+                    "token_endpoint_auth_method": "client_secret_post",
+                    "created_at": "2026-01-01T00:00:00Z"
+                }
+            },
+            "tokens": {}
+        });
+        std::fs::write(
+            tmp.path().join("oauth_state.json"),
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let store = OAuthStore::load_or_init(tmp.path()).unwrap();
+        assert_eq!(store.setup_pin(), "654321");
+        assert_eq!(
+            store.static_client_credentials(),
+            Some(("laca-static-client".into(), "existing-secret-123".into()))
+        );
+        assert!(
+            store
+                .validate_authorize_request(
+                    "laca-static-client",
+                    "https://chatgpt.com/connector/oauth/OL36hdm0vMC7",
+                )
+                .is_ok()
+        );
+        assert!(
+            store
+                .validate_authorize_request(
+                    "laca-static-client",
+                    "https://chatgpt.com/connector_platform_oauth_redirect",
+                )
+                .is_ok()
+        );
+        assert!(
+            store
+                .validate_authorize_request(
+                    "laca-static-client",
+                    "https://chatgpt.com/connector_platform_oauth_redirect.evil",
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn authorization_server_metadata_advertises_rfc9207_iss() {
+        let meta = OAuthStore::authorization_server_metadata("https://example.ts.net/");
+        assert_eq!(meta["issuer"], "https://example.ts.net");
+        assert_eq!(meta["authorization_response_iss_parameter_supported"], true);
     }
 }

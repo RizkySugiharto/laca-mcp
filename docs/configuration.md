@@ -107,6 +107,9 @@ trust_annotations = false
 block_destructive_shell = true
 # Requires reading an existing file before Edit or Write overwrite (checks SHA-256)
 require_read_before_edit = true
+# Optional extra OAuth 2.1 redirect URIs (exact HTTPS URLs or HTTPS non-root prefixes ending in `/`)
+# Rejects wildcards, bare origins, credentials, queries, fragments, and non-HTTPS non-loopback entries
+extra_oauth_redirect_prefixes = []
 
 [tunnel]
 # "tailscale" | "cloudflared" | "none"

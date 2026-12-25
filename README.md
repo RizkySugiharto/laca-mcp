@@ -8,7 +8,7 @@
 
 # LACA: Local Agentic Coding Assistant MCP
 
-**Connect Gemini Web (`gemini.google.com`) directly to files, folders, and tools on your own computer.**
+**Connect Gemini Web (`gemini.google.com`) and ChatGPT Web (`chatgpt.com`) directly to files, folders, and tools on your own computer.**
 Single Rust binary. Built-in OAuth 2.1 security. Automated Tailscale Funnel or Cloudflare Tunnel.
 
 <p>
@@ -35,7 +35,7 @@ Single Rust binary. Built-in OAuth 2.1 security. Automated Tailscale Funnel or C
 
 ---
 
-> **TL;DR (What is LACA?)**: **LACA** (`laca-mcp`, short for *Local Agentic Coding Assistant MCP*) is a free-for-personal-use program you run on Windows, macOS, or Linux. It lets **Gemini Web** (`gemini.google.com`) safely read files, search folders, edit code, run terminal commands, and use your local AI skills on your own computer. It includes its own secure login system (OAuth 2.1 with a 6-digit PIN), sets up a safe HTTPS connection (Tailscale Funnel or Cloudflare Tunnel), and works with local MCP apps like Antigravity CLI, Claude Code, and Codex.
+> **TL;DR (What is LACA?)**: **LACA** (`laca-mcp`, short for *Local Agentic Coding Assistant MCP*) is a free-for-personal-use program you run on Windows, macOS, or Linux. It lets **Gemini Web** (`gemini.google.com`) and **ChatGPT Web** (`chatgpt.com`) safely read files, search folders, edit code, run terminal commands, and use your local AI skills on your own computer. It includes its own secure login system (OAuth 2.1 with PKCE `S256`, RFC 9207 issuer checks, and a 6-digit PIN), sets up a safe HTTPS connection (Tailscale Funnel or Cloudflare Tunnel), and works with local MCP apps like Antigravity CLI, Claude Code, and Codex.
 
 ---
 
@@ -58,11 +58,11 @@ You do **not** need to be a programmer or know Rust to follow the setup below. E
   <img src="assets/how-it-works.svg" alt="Four beginner steps: create a free Tailscale account, install LACA, open the local dashboard to copy the URL and PIN, and paste them into Gemini Web" width="100%" />
 </p>
 
-Normally, Gemini Web only sees what you paste into the chat box. **LACA** acts like a locked bridge between Google's Gemini website and your computer:
+Normally, web AI assistants like Gemini Web and ChatGPT Web only see what you paste into the chat box. **LACA** acts like a locked bridge between those cloud websites and your computer:
 
 1. A free tunnel (**Tailscale Funnel** or **Cloudflare Tunnel**) gives your computer a temporary or permanent `https://...` address without changing your home Wi-Fi router settings.
 2. **LACA** sits behind that address and blocks everyone who does not have your **OAuth 2.1 login token** (approved with a **6-digit PIN** that only you can see on your own screen).
-3. Once connected, Gemini Web can call **13 built-in tools** (grouped and batched so requests stay fast and avoid timeouts) to help you inspect projects, write or fix files, and run commands.
+3. Once connected, Gemini Web or ChatGPT Web can call **13 built-in tools** (grouped and batched so requests stay fast and avoid timeouts) to help you inspect projects, write or fix files, and run commands.
 
 <p align="center">
   <img src="assets/architecture.svg" alt="LACA architecture showing Gemini Web connecting through Tailscale Funnel or Cloudflared HTTP/2 into the OAuth 2.1 gate, isolated loopback control plane, and 13-tool batch harness" width="100%" />
@@ -77,7 +77,7 @@ Plan for about **5 to 10 minutes** the first time. After setup, you only need to
 ### What You Need Before Starting
 
 - A computer running **Windows 10/11**, **macOS**, or **Linux**.
-- A **Google account** that can open **[gemini.google.com](https://gemini.google.com)** (with Connected Apps / Developer Mode available).
+- A **Google account** that can open **[gemini.google.com](https://gemini.google.com)** (with Connected Apps / Developer Mode available), **OR** an **OpenAI account** that can add custom MCP servers at **[chatgpt.com/plugins](https://chatgpt.com/plugins)**.
 - Either:
   - A free **[Tailscale](https://tailscale.com)** account *(recommended: keeps the same web address every time)*, **OR**
   - **No extra account at all** using **Cloudflare Tunnel** *(gives a temporary web address that changes each time you restart)*.
@@ -188,7 +188,11 @@ On that page:
 
 ---
 
-### Step 5: Connect LACA to Gemini Web
+### Step 5: Connect LACA to Gemini Web or ChatGPT Web
+
+Choose the AI client you use below. Both connect through OAuth 2.1 with Dynamic Client Registration (DCR) and share the same 13-tool harness.
+
+#### Option A: Gemini Web (`gemini.google.com`)
 
 1. Open **[gemini.google.com/devmode](https://gemini.google.com/devmode)** (or **Settings -> Connected Apps -> Custom** in Gemini Web).
 2. Click **Create new** (or **Connect to an MCP server**).
@@ -198,6 +202,21 @@ On that page:
 6. Click **Connect**.
 7. A secure approval popup appears: enter your **6-digit LACA Approval PIN** and click **Approve Access**.
 8. Open the **Tool Schemas** tab in Developer Mode to verify all **13 tools** appear.
+
+Full guide: [docs/gemini-web-setup.md](docs/gemini-web-setup.md).
+
+#### Option B: ChatGPT Web (`chatgpt.com`)
+
+1. Open **[chatgpt.com/plugins](https://chatgpt.com/plugins)**.
+2. Click **Add** and select the option to add a **custom MCP server**.
+3. Type a friendly name such as `LACA Local Agentic Coding Assistant`.
+4. Under **Connection**, choose **Server URL** and paste your **MCP Endpoint URL** (make sure it ends with `/mcp`).
+5. Under **Authentication**, choose **OAuth** (leave **Registration method** as **Dynamic Client Registration (DCR)**).
+6. Check **I understand and want to continue** and click **Create as a plugin**.
+7. Click **Continue to <your server name>** to open the approval screen, enter your **6-digit LACA Approval PIN**, and click **APPROVE ACCESS**.
+8. Open the local dashboard at `http://127.0.0.1:3789/` to verify `oauth.dcr`, `oauth.authorize`, `oauth.token`, `mcp.initialize`, and `mcp.tools/list` (`returned 13 tools`) appear cleanly.
+
+Full guide: [docs/chatgpt-web-setup.md](docs/chatgpt-web-setup.md).
 
 ---
 
@@ -275,7 +294,7 @@ Full parameter documentation lives in [docs/tools-reference.md](docs/tools-refer
 
 | Feature | Manual Copy-Paste | Basic Local MCP Server | LACA (`laca-mcp`) |
 | :--- | :--- | :--- | :--- |
-| Works with Gemini Web (`gemini.google.com`) | Manual only | Usually fails (`localhost` blocked) | Built-in HTTPS tunnel + OAuth 2.1 DCR |
+| Works with Gemini Web & ChatGPT Web | Manual only | Usually fails (`localhost` blocked) | Built-in HTTPS tunnel + OAuth 2.1 DCR + RFC 9207 `iss` |
 | Setup difficulty | High (lots of pasting) | Often requires manual ngrok/reverse proxy | 3-question arrow-key `laca setup` |
 | Rust / Node / Python runtime required | None | Often requires Node or Python | Single static Rust binary |
 | Handles Gemini Web ~60s timeout | N/A | Often times out on long builds | `<=48s` cap + auto-backgrounding to `Monitor` |
@@ -309,6 +328,7 @@ Read the full threat model in [docs/security-model.md](docs/security-model.md) a
 | `laca` command not found | Binary folder is not on your `PATH` yet | Close and reopen your terminal, or run `target\release\laca.exe` / `./target/release/laca` directly |
 | Tailscale Funnel link will not start | HTTPS Certificates or Funnel not enabled on your tailnet | Visit [login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns) to turn on **HTTPS Certificates**, then retry `laca start` |
 | Changed confirmation mode or updated `laca`, but Gemini Web behaves the old way | Gemini Web caches tool schemas | Open [gemini.google.com/devmode](https://gemini.google.com/devmode) and click **Sync schema** |
+| ChatGPT Web shows **`Some app settings were rejected`** | Running an older `laca` build without ChatGPT redirect URIs in the OAuth allowlist | Rebuild/update to the latest `laca`, restart the server, and retry ([docs/chatgpt-web-setup.md](docs/chatgpt-web-setup.md)) |
 | Lost track of your PIN or URL | Terminal output is redacted for security | Open your local dashboard at `http://127.0.0.1:3789/` and click the eye icon or **Copy** |
 | Installer returns HTTP 404 | No GitHub Release binary published yet | Build from source using [Option B](#option-b-build-from-source-works-anytime) |
 
@@ -320,6 +340,9 @@ More fixes (including `case 1178` and `case 1280`): [docs/troubleshooting.md](do
 
 ### Is LACA free to use?
 Yes, for **personal, educational, research, and noncommercial community use** under the [PolyForm Noncommercial License 1.0.0](LICENSE). Commercial use is not permitted without written permission from the author.
+
+### Does LACA work with ChatGPT Web as well as Gemini Web?
+Yes. LACA supports both **Gemini Web** (`gemini.google.com`) and **ChatGPT Web** (`chatgpt.com/plugins`) over Streamable HTTP and OAuth 2.1 DCR (with RFC 9207 `iss` support and built-in redirect allowlisting for both clients). See [docs/chatgpt-web-setup.md](docs/chatgpt-web-setup.md) and [docs/gemini-web-setup.md](docs/gemini-web-setup.md).
 
 ### Does LACA work on Gemini Web free and paid plans?
 LACA works wherever **Gemini Web Developer Mode / Connected Apps** lets you add a custom remote MCP server over HTTPS with OAuth 2.1. Check [gemini.google.com/devmode](https://gemini.google.com/devmode) on your Google account.
@@ -343,10 +366,10 @@ Yes. LACA stores your OAuth tokens, active sessions, and `config.toml` in your u
 
 ## Glossary for Beginners
 
-- **MCP (Model Context Protocol):** An open standard that lets AI apps like Gemini Web safely talk to external tools and local files.
-- **Tailscale Funnel:** A free Tailscale feature that gives your computer a secure `https://...ts.net` address so Google's servers can reach LACA without router setup.
+- **MCP (Model Context Protocol):** An open standard that lets AI apps like Gemini Web and ChatGPT Web safely talk to external tools and local files.
+- **Tailscale Funnel:** A free Tailscale feature that gives your computer a secure `https://...ts.net` address so cloud AI backends can reach LACA without router setup.
 - **Cloudflare Tunnel:** An alternative free HTTPS tunnel (`*.trycloudflare.com`) that requires no account for quick testing.
-- **OAuth 2.1:** The standard login protocol that lets you grant Gemini Web access without sharing passwords.
+- **OAuth 2.1:** The standard login protocol that lets you grant Gemini Web or ChatGPT Web access without sharing passwords.
 - **Loopback / `127.0.0.1`:** A private network address that only works on your own computer; outsiders on the internet cannot open it.
 - **Stdio Mode:** Connecting two programs on the same computer directly (no internet tunnel needed).
 - **Skill (`SKILL.md`):** A plain-text instruction file teaching an AI agent how to handle a specific task or project workflow.
@@ -359,7 +382,8 @@ Yes. LACA stores your OAuth tokens, active sessions, and `config.toml` in your u
 | :--- | :--- |
 | [docs/README.md](docs/README.md) | Complete documentation index |
 | [docs/getting-started.md](docs/getting-started.md) | Quick install, setup wizard, verification, OS autostart |
-| [docs/gemini-web-setup.md](docs/gemini-web-setup.md) | Connected Apps / Developer Mode OAuth 2.1 guide |
+| [docs/gemini-web-setup.md](docs/gemini-web-setup.md) | Gemini Web Connected Apps / Developer Mode OAuth 2.1 guide |
+| [docs/chatgpt-web-setup.md](docs/chatgpt-web-setup.md) | ChatGPT Web custom MCP server OAuth 2.1 DCR guide |
 | [docs/tools-reference.md](docs/tools-reference.md) | Full reference for all 13 tools and deferred built-ins |
 | [docs/configuration.md](docs/configuration.md) | CLI commands, `config.toml`, env vars, stdio config |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Error codes (`1005`, `1178`, `1280`), tunnels, OAuth fixes |
@@ -368,7 +392,7 @@ Yes. LACA stores your OAuth tokens, active sessions, and `config.toml` in your u
 | [docs/tunneling.md](docs/tunneling.md) | Tailscale Funnel state machine, watchdog, Cloudflared |
 | [docs/rag-repomap-skills.md](docs/rag-repomap-skills.md) | Tree-sitter RepoMap, PageRank, BM25/RRF, RTK spillover |
 | [docs/security-model.md](docs/security-model.md) | Threat model, `is_strict_local_request`, `PathGuard` |
-| [docs/adr/README.md](docs/adr/README.md) | Architecture Decision Records (`ADR-0001` to `ADR-0011`) |
+| [docs/adr/README.md](docs/adr/README.md) | Architecture Decision Records (`ADR-0001` to `ADR-0012`) |
 | [CONTEXT.md](CONTEXT.md) | Canonical domain model and invariants |
 | [AGENTS.md](AGENTS.md) | Rules and workflows for AI coding agents |
 | [llms.txt](llms.txt) | Machine-readable index for AI search engines and LLMs |

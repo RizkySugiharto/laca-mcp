@@ -120,7 +120,13 @@ async fn oauth_register(
     State(state): State<Arc<AppState>>,
     Json(req): Json<DcrRequest>,
 ) -> Response {
-    match state.oauth.register_client(req) {
+    let extras = state
+        .config
+        .read()
+        .security
+        .extra_oauth_redirect_prefixes
+        .clone();
+    match state.oauth.register_client_with_extras(req, &extras) {
         Ok(resp) => {
             state.record_event(
                 "oauth.dcr",
@@ -168,9 +174,15 @@ async fn oauth_authorize_get(
         )
             .into_response();
     }
+    let extras = state
+        .config
+        .read()
+        .security
+        .extra_oauth_redirect_prefixes
+        .clone();
     match state
         .oauth
-        .validate_authorize_request(&q.client_id, &q.redirect_uri)
+        .validate_authorize_request_with_extras(&q.client_id, &q.redirect_uri, &extras)
     {
         Ok(client) => {
             let html = ui::render_consent_page(&state, &client, &q, None);
@@ -202,12 +214,37 @@ pub struct AuthorizeForm {
 
 async fn oauth_authorize_post(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<AuthorizeForm>,
 ) -> Response {
+    let extras = state
+        .config
+        .read()
+        .security
+        .extra_oauth_redirect_prefixes
+        .clone();
+    if let Err(err) =
+        state
+            .oauth
+            .validate_authorize_request_with_extras(&form.client_id, &form.redirect_uri, &extras)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(ui::render_error_page(
+                "INVALID_REQUEST",
+                "Invalid OAuth Request",
+                &err.to_string(),
+            )),
+        )
+            .into_response();
+    }
     let mut redirect = match url::Url::parse(&form.redirect_uri) {
         Ok(u) => u,
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid redirect_uri").into_response(),
     };
+    let iss = request_origin(&state, &headers)
+        .trim_end_matches('/')
+        .to_string();
 
     if form.action != "approve" {
         {
@@ -216,18 +253,20 @@ async fn oauth_authorize_post(
             if let Some(ref st) = form.state {
                 pairs.append_pair("state", st);
             }
+            pairs.append_pair("iss", &iss);
         }
         return Redirect::to(redirect.as_str()).into_response();
     }
 
     let pin = form.pin.as_deref().unwrap_or("");
-    match state.oauth.approve_and_issue_code(
+    match state.oauth.approve_and_issue_code_with_extras(
         pin,
         &form.client_id,
         &form.redirect_uri,
         form.code_challenge.clone(),
         form.code_challenge_method.clone(),
         form.scope.clone(),
+        &extras,
     ) {
         Ok(code) => {
             state.record_event(
@@ -243,6 +282,7 @@ async fn oauth_authorize_post(
                 if let Some(ref st) = form.state {
                     pairs.append_pair("state", st);
                 }
+                pairs.append_pair("iss", &iss);
             }
             Redirect::to(redirect.as_str()).into_response()
         }
@@ -263,10 +303,11 @@ async fn oauth_authorize_post(
                 code_challenge: form.code_challenge.clone(),
                 code_challenge_method: form.code_challenge_method.clone(),
             };
-            match state
-                .oauth
-                .validate_authorize_request(&form.client_id, &form.redirect_uri)
-            {
+            match state.oauth.validate_authorize_request_with_extras(
+                &form.client_id,
+                &form.redirect_uri,
+                &extras,
+            ) {
                 Ok(client) => Html(ui::render_consent_page(
                     &state,
                     &client,

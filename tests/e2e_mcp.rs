@@ -1168,3 +1168,182 @@ rl.on('line', (line) => {{
     assert_eq!(statuses[0].cached_tools, 5);
     assert!(!statuses[0].connected, "disk cache should serve ToolSearch without spawning server");
 }
+
+#[tokio::test]
+async fn chatgpt_web_oauth_dcr_rfc9207_iss_and_extra_redirect_allowlist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.skills.auto_discover_global = false;
+    cfg.skills.auto_discover_project = false;
+    cfg.downstream_mcp.auto_import_local_configs = false;
+    cfg.server.public_base_url = Some("https://demo-node.example.ts.net".into());
+    cfg.security.extra_oauth_redirect_prefixes =
+        vec!["https://extra-client.example/oauth/callback".into()];
+
+    let (base, state) = spawn_test_server(cfg, &data_dir, &work_dir).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Metadata advertises RFC 9207 issuer support
+    let asm: Value = client
+        .get(format!("{base}/.well-known/oauth-authorization-server"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(asm["issuer"], "https://demo-node.example.ts.net");
+    assert_eq!(asm["authorization_response_iss_parameter_supported"], true);
+
+    // 2. DCR accepts ChatGPT stable redirect URI and defaults client_name neutrally
+    let stable_redir = "https://chatgpt.com/connector_platform_oauth_redirect";
+    let dcr_resp = client
+        .post(format!("{base}/oauth/register"))
+        .json(&json!({
+            "redirect_uris": [stable_redir],
+            "token_endpoint_auth_method": "none"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dcr_resp.status(), reqwest::StatusCode::CREATED);
+    let dcr: Value = dcr_resp.json().await.unwrap();
+    let client_id = dcr["client_id"].as_str().unwrap().to_string();
+    assert_eq!(dcr["client_name"], "MCP OAuth Client");
+
+    // 3. DCR accepts ChatGPT per-connector redirect URI and configured extra HTTPS redirect
+    let dynamic_dcr = client
+        .post(format!("{base}/oauth/register"))
+        .json(&json!({
+            "client_name": "ChatGPT",
+            "redirect_uris": [
+                "https://chatgpt.com/connector/oauth/TestCallback123",
+                "https://extra-client.example/oauth/callback"
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dynamic_dcr.status(), reqwest::StatusCode::CREATED);
+
+    // 4. DCR rejects untrusted / traversal redirect URIs
+    let bad_dcr = client
+        .post(format!("{base}/oauth/register"))
+        .json(&json!({
+            "redirect_uris": ["https://chatgpt.com/connector/oauth/../../evil"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_dcr.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 5. Authorize POST approve appends exact RFC 9207 `iss`
+    let verifier = "chatgpt-pkce-verifier-0123456789-abcdefghijklmnopqrstuvwxyz";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let pin = state.oauth.setup_pin();
+
+    let approve_resp = client
+        .post(format!("{base}/oauth/authorize"))
+        .form(&[
+            ("action", "approve"),
+            ("pin", &pin),
+            ("client_id", &client_id),
+            ("redirect_uri", stable_redir),
+            ("state", "st-approve"),
+            ("scope", "mcp"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status(), reqwest::StatusCode::SEE_OTHER);
+    let approve_loc = url::Url::parse(
+        approve_resp
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let approve_q: std::collections::HashMap<_, _> =
+        approve_loc.query_pairs().into_owned().collect();
+    assert_eq!(approve_q.get("state").map(String::as_str), Some("st-approve"));
+    assert_eq!(
+        approve_q.get("iss").map(String::as_str),
+        Some("https://demo-node.example.ts.net")
+    );
+    let code = approve_q.get("code").unwrap().clone();
+
+    // 6. Authorize POST deny appends exact RFC 9207 `iss` too
+    let deny_resp = client
+        .post(format!("{base}/oauth/authorize"))
+        .form(&[
+            ("action", "deny"),
+            ("client_id", &client_id),
+            ("redirect_uri", stable_redir),
+            ("state", "st-deny"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deny_resp.status(), reqwest::StatusCode::SEE_OTHER);
+    let deny_loc = url::Url::parse(
+        deny_resp
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let deny_q: std::collections::HashMap<_, _> = deny_loc.query_pairs().into_owned().collect();
+    assert_eq!(deny_q.get("error").map(String::as_str), Some("access_denied"));
+    assert_eq!(deny_q.get("state").map(String::as_str), Some("st-deny"));
+    assert_eq!(
+        deny_q.get("iss").map(String::as_str),
+        Some("https://demo-node.example.ts.net")
+    );
+
+    // 7. Authorize POST deny with an unregistered/evil redirect URI must fail with 400 (no open redirect)
+    let evil_deny = client
+        .post(format!("{base}/oauth/authorize"))
+        .form(&[
+            ("action", "deny"),
+            ("client_id", &client_id),
+            ("redirect_uri", "https://evil.example/phish"),
+            ("state", "x"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_deny.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 8. Token exchange for public PKCE client (`token_endpoint_auth_method: "none"`) works and reaches /mcp
+    let tok: Value = client
+        .post(format!("{base}/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", stable_redir),
+            ("client_id", &client_id),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = tok["access_token"].as_str().unwrap();
+    let ping = mcp_call(&client, &base, token, "chatgpt-s1", "ping", json!({})).await;
+    assert_eq!(ping["result"], json!({}));
+}

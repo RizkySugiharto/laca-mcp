@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Symptom-first diagnostics for Gemini Web connection errors, tunneling, OAuth 2.1, and tool guardrails.
+Symptom-first diagnostics for Gemini Web and ChatGPT Web connection errors, tunneling, OAuth 2.1, and tool guardrails.
 
 ---
 
@@ -64,9 +64,16 @@ Symptom-first diagnostics for Gemini Web connection errors, tunneling, OAuth 2.1
 - **Cause**: Stale PIN or rotated PIN.
 - **Fix**: Check the current 6-digit PIN via `laca status` or `http://127.0.0.1:3789/`.
 
-### "redirect_uri is not in the Google Account Linking or loopback allowlist"
-- **Cause**: Client passed a redirect URI outside `https://oauth-redirect{,-sandbox,-test}.googleusercontent.com/{r,a}/*` and `http(s)://127.0.0.1:*` / `localhost:*`.
-- **Fix**: Connect from official Gemini Web (`gemini.google.com`) or a local MCP inspector running on loopback.
+### "redirect_uri is not in the allowed OAuth redirect list" (or ChatGPT `"Some app settings were rejected"`)
+- **Cause**: Either you are running an older `laca` build that did not allowlist ChatGPT Web's redirect URIs (`https://chatgpt.com/connector/oauth/*`, `https://chatgpt.com/connector_platform_oauth_redirect`, `https://platform.openai.com/apps-manage/oauth`), or another MCP client passed a redirect URI outside the built-in allowlist.
+- **Fix**:
+  1. Rebuild/upgrade to the latest `laca` and restart the server (missing defaults on `laca-static-client` are backfilled automatically on startup without rotating secrets or tokens).
+  2. For custom HTTPS MCP clients, add the exact URL or non-root HTTPS prefix (ending with `/`) under `security.extra_oauth_redirect_prefixes` in `config.toml`. Wildcards, bare origins, credentials, queries, fragments, and traversal segments are rejected.
+  3. If ChatGPT Web keeps using a per-connector callback URL after upgrading `laca`, re-run OAuth discovery or recreate the plugin so it picks up `authorization_response_iss_parameter_supported: true`.
+
+### ChatGPT Web Shows "OIDC enabled" Checked in Advanced OAuth Settings
+- **Cause**: `laca` serves `/.well-known/openid-configuration` with HTTP `200` (aliasing RFC 8414 metadata) to satisfy OAuth discovery compatibility.
+- **Fix**: No action is required. Leave it as discovered. Live verification confirms it does not block DCR, `/oauth/authorize`, token exchange, or MCP tool calls.
 
 ### `403 Forbidden` when Opening `http://127.0.0.1:3789/`
 - **Cause**: The admin UI and `/api/local/*` are strictly loopback-only and reject any request carrying reverse-proxy headers (`X-Forwarded-*`, `CF-*`, `Tailscale-User-Login`, `X-Real-IP`) or accessed via the public `*.ts.net` hostname.
