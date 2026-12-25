@@ -37,7 +37,7 @@ Read the complete beginner setup guide (starting from installing Tailscale and e
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `LACA_VERSION` | `0.2.0` | Release version to download (without leading `v`) |
+| `LACA_VERSION` | `0.2.1` | Release version to download (without leading `v`) |
 | `LACA_REPO` | `RizkySugiharto/laca-mcp` | GitHub `owner/repo` hosting release binaries |
 | `LACA_SKIP_CHECKSUM` | unset | Set to `1` only for custom mirrors without `SHA256SUMS.txt` |
 
