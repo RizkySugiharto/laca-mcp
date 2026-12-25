@@ -19,7 +19,7 @@ Pick one method for your OS.
 ### Windows (PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/<owner>/<repo>/main/install/install.ps1 | iex
+irm https://raw.githubusercontent.com/RizkySugiharto/laca-mcp/main/install/install.ps1 | iex
 ```
 
 Installs `laca.exe` into `%LOCALAPPDATA%\laca\bin` and adds it to your user `PATH`.
@@ -27,7 +27,7 @@ Installs `laca.exe` into `%LOCALAPPDATA%\laca\bin` and adds it to your user `PAT
 ### macOS / Linux
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/install/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/RizkySugiharto/laca-mcp/main/install/install.sh | sh
 ```
 
 Installs `laca` into `~/.local/bin/laca` (override with `LACA_INSTALL_DIR`).
@@ -82,20 +82,9 @@ When `Tailscale Funnel` starts for the first time:
 
 1. If system Tailscale is already installed and online, `laca` reuses it automatically.
 2. Otherwise, `laca` downloads the official Tailscale binaries into `<data_dir>/bin/tailscale` (using rootless `msiexec /a` unpack on Windows — no admin/UAC prompt required) and spawns userspace `tailscaled`.
-3. A Tailscale login URL opens in your browser (and prints in the terminal). Sign in once.
-4. If Funnel is not yet enabled on your tailnet, `laca` detects the exact Tailscale admin URL and opens it for a one-click enable.
-5. Once online, your terminal prints:
-
-```text
-============================================================
-  READY FOR GEMINI WEB!
-  1. Open https://gemini.google.com/devmode (or Settings -> Connected Apps)
-  2. Click 'Create new' and paste MCP Server URL:
-       https://<your-node>.ts.net/mcp
-  3. Leave Client ID/Secret blank (OAuth 2.1 DCR is automatic)
-  4. When prompted, enter PIN: 123456
-============================================================
-```
+3. Once started, open the local loopback dashboard at `http://127.0.0.1:3789/` (CLI output intentionally redacts tunnel URLs, login URLs, and Approval PINs). Sign in to Tailscale in your browser if prompted.
+4. If Funnel is not yet enabled on your tailnet, `laca` opens the Tailscale admin URL in your browser for a one-click enable.
+5. Once online, reveal or copy your `https://<your-node>.ts.net/mcp` URL and 6-digit Approval PIN from `http://127.0.0.1:3789/` (masked behind eye-toggle buttons by default), then paste the URL into **https://gemini.google.com/devmode** and approve with your PIN.
 
 ---
 
@@ -141,4 +130,4 @@ laca autostart status
 
 - Connect Gemini Web in 1 minute: [Gemini Web Setup Guide](gemini-web-setup.md)
 - Connect Antigravity CLI / OpenClaude / Claude Code via stdio: [Configuration & CLI Reference](configuration.md#local-stdio-mode)
-- Explore all 12 tools: [12-Tool Harness Reference](tools-reference.md)
+- Explore all 13 tools: [13-Tool Hybrid Batch Harness Reference](tools-reference.md)

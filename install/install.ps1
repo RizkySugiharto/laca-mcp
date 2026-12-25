@@ -1,8 +1,8 @@
 # Zero-Rust-install Windows PowerShell installer for LACA MCP
-# Usage: irm https://raw.githubusercontent.com/<owner>/<repo>/main/install/install.ps1 | iex
+# Usage: irm https://raw.githubusercontent.com/RizkySugiharto/laca-mcp/main/install/install.ps1 | iex
 $ErrorActionPreference = "Stop"
 
-$Repo = if ($env:LACA_REPO) { $env:LACA_REPO } else { "local-agentic-coding-assistant-mcp" }
+$Repo = if ($env:LACA_REPO) { $env:LACA_REPO } else { "RizkySugiharto/laca-mcp" }
 $Version = if ($env:LACA_VERSION) { $env:LACA_VERSION } else { "latest" }
 $Arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq "Arm64") { "aarch64" } else { "x86_64" }
 $Asset = "laca-$Arch-pc-windows-msvc.zip"

@@ -124,4 +124,4 @@ src/
 
 - **Release profile** (`Cargo.toml`): `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"` — produces a single ~17 MB static binary (`laca.exe` on Windows).
 - **CI Release Matrix** (`.github/workflows/release.yml`): Builds `x86_64-pc-windows-msvc` (`.zip`), `aarch64-apple-darwin`, `x86_64-apple-darwin`, and `x86_64-unknown-linux-gnu` (`.tar.gz`) with `SHA256SUMS.txt`.
-  - *Note for maintainers*: `install/install.sh` and `npm/bin/laca.mjs` currently request `*-unknown-linux-musl` and `aarch64` targets; align the release matrix targets (and replace `<owner>/<repo>` / `LACA_REPO` defaults) before publishing public GitHub Releases.
+  - *Note for maintainers*: `install/install.ps1`, `install/install.sh`, and `npm/bin/laca.mjs` default to `RizkySugiharto/laca-mcp`; confirm `aarch64` Linux/Windows release matrix targets before publishing public GitHub Releases.

@@ -1,9 +1,9 @@
 #!/usr/bin/env sh
 # Zero-Rust-install macOS/Linux installer for LACA MCP
-# Usage: curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/install/install.sh | sh
+# Usage: curl -fsSL https://raw.githubusercontent.com/RizkySugiharto/laca-mcp/main/install/install.sh | sh
 set -eu
 
-REPO="${LACA_REPO:-local-agentic-coding-assistant-mcp}"
+REPO="${LACA_REPO:-RizkySugiharto/laca-mcp}"
 VERSION="${LACA_VERSION:-latest}"
 INSTALL_DIR="${LACA_INSTALL_DIR:-$HOME/.local/bin}"
 
@@ -20,8 +20,8 @@ case "$OS" in
     ;;
   Linux)
     case "$ARCH" in
-      aarch64|arm64) TARGET="aarch64-unknown-linux-musl" ;;
-      x86_64)        TARGET="x86_64-unknown-linux-musl" ;;
+      aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+      x86_64)        TARGET="x86_64-unknown-linux-gnu" ;;
       *) echo "Unsupported Linux arch: $ARCH" >&2; exit 1 ;;
     esac
     ;;

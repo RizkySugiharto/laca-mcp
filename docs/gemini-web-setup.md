@@ -7,7 +7,7 @@ Step-by-step guide to linking your local `laca` MCP server with **Gemini Web** (
 ## Prerequisites
 
 - `laca` is running (`laca setup` or `laca start`) with an active **public HTTPS tunnel** (`https://<your-node>.ts.net/mcp` or `https://<random>.trycloudflare.com/mcp`).
-- You have your **6-digit LACA Setup PIN** from the terminal output, `laca status`, or the loopback dashboard at `http://127.0.0.1:3789/`.
+- You have your **6-digit LACA Setup PIN** from the loopback dashboard at `http://127.0.0.1:3789/` (masked behind the eye-toggle button; CLI output intentionally redacts secrets and URLs).
 
 > **Why public HTTPS is required:** Google's cloud backend calls your MCP URL directly (`User-Agent: Google`). Private `http://127.0.0.1` or `localhost` URLs fail in Gemini Web with error `case 1005`.
 
@@ -32,7 +32,7 @@ Step-by-step guide to linking your local `laca` MCP server with **Gemini Web** (
 1. Gemini Web opens a popup pointing to `https://<your-node>.ts.net/oauth/authorize`.
 2. Review the client details (`Filesystem Access: Full local machine access (any directory)`).
 3. Enter your **6-digit LACA Setup PIN** and click **Approve Access**.
-4. Gemini Web exchanges the authorization code (with PKCE `S256`) for a 30-day access token and a **non-rotating persistent refresh token** (valid 365 days), then snapshots `tools/list` (12 tools) and server `instructions`.
+4. Gemini Web exchanges the authorization code (with PKCE `S256`) for a 30-day access token and a **non-rotating persistent refresh token** (valid 365 days), then snapshots `tools/list` (13 tools) and server `instructions`.
 
 ### Alternative: Static OAuth Client Credentials
 
@@ -48,8 +48,8 @@ If your Gemini Web surface prefers pre-provisioned credentials instead of DCR:
 In `https://gemini.google.com/devmode`:
 
 1. Open the **Tool Schemas** tab for your connected `laca` server.
-2. Confirm all 12 tools appear:
-   `Agent`, `Bash`, `Edit`, `Glob`, `Grep`, `Monitor`, `Read`, `RepoMap`, `Skill`, `snip`, `ToolSearch`, `Write`.
+2. Confirm all 13 tools appear:
+   `Batch`, `Agent`, `Bash`, `Edit`, `Glob`, `Grep`, `Monitor`, `Read`, `RepoMap`, `Skill`, `snip`, `ToolSearch`, `Write`.
 3. Open your local dashboard at `http://127.0.0.1:3789/` and verify `mcp.initialize` and `mcp.tools/list` appear in the **Live MCP & OAuth Event Log**.
 
 ---

@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use or reference LACA in articles, guides, or research, please cite it using the metadata below."
+title: "LACA: Local Agentic Coding Assistant MCP"
+abstract: "A single-binary Rust Model Context Protocol (MCP) server that connects Gemini Web and local stdio MCP clients to local filesystems, shells, Tree-sitter RepoMap RAG, SKILL.md workflows, and downstream MCP servers via embedded OAuth 2.1 and automated Tailscale Funnel or Cloudflared HTTP/2 tunneling."
+authors:
+  - name: "Rizky Sugiharto"
+    alias: "RizkySugiharto"
+version: 0.1.0
+license: "PolyForm-Noncommercial-1.0.0"
+repository-code: "https://github.com/RizkySugiharto/laca-mcp"
+url: "https://github.com/RizkySugiharto/laca-mcp"
+keywords:
+  - mcp
+  - model-context-protocol
+  - gemini-web
+  - agentic-coding
+  - rust
+  - oauth2
+  - tailscale-funnel
+  - cloudflare-tunnel
+  - tree-sitter
+  - code-rag

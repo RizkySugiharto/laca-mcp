@@ -1,67 +1,389 @@
-# `laca` — Local Agentic Coding Assistant MCP
+<div align="center">
 
-A single-binary **Rust** MCP server that connects **Gemini Web** (`gemini.google.com`) — and local stdio MCP clients — directly to your computer with **zero manual Tailscale setup**, **zero Rust install required**, **any-directory access**, and a lean **12-tool coding harness**.
+<a href="https://github.com/RizkySugiharto/laca-mcp">
+  <img src="assets/banner.svg" alt="LACA: Local Agentic Coding Assistant MCP connecting Gemini Web to your computer" width="100%" />
+</a>
+
+<br /><br />
+
+# LACA: Local Agentic Coding Assistant MCP
+
+**Connect Gemini Web (`gemini.google.com`) directly to files, folders, and tools on your own computer.**
+Single Rust binary. Built-in OAuth 2.1 security. Automated Tailscale Funnel or Cloudflare Tunnel.
+
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-ff7a1a?style=flat-square" alt="License: PolyForm Noncommercial 1.0.0" /></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built%20with-Rust%202024-0f0f0f?style=flat-square&logo=rust&logoColor=ff7a1a" alt="Built with Rust" /></a>
+  <a href="docs/protocols-oauth-mcp.md"><img src="https://img.shields.io/badge/MCP-Streamable%20HTTP%20%2B%20Stdio-151515?style=flat-square" alt="MCP Streamable HTTP and Stdio" /></a>
+  <a href="docs/tools-reference.md"><img src="https://img.shields.io/badge/Tools-13%20Hybrid%20Batch-4ade80?style=flat-square&labelColor=0f0f0f" alt="13 Hybrid Batch Tools" /></a>
+  <a href="docs/security-model.md"><img src="https://img.shields.io/badge/Auth-OAuth%202.1%20%2B%20PKCE%20%2B%20PIN-ff7a1a?style=flat-square&labelColor=0f0f0f" alt="OAuth 2.1 PKCE and 6-Digit PIN" /></a>
+  <img src="https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-a3a29c?style=flat-square&labelColor=0f0f0f" alt="Supports Windows, macOS, and Linux" />
+  <a href="https://github.com/RizkySugiharto/laca-mcp/actions"><img src="https://img.shields.io/badge/CI-Release%20Matrix-151515?style=flat-square&logo=githubactions&logoColor=f3f2ed" alt="Release Matrix" /></a>
+</p>
+
+<p>
+  <a href="#complete-beginner-setup-guide">Beginner Setup</a> ·
+  <a href="#how-it-works">How It Works</a> ·
+  <a href="#what-laca-can-do">What It Does</a> ·
+  <a href="#security-at-a-glance">Security</a> ·
+  <a href="#faq">FAQ</a> ·
+  <a href="docs/README.md">Full Docs</a> ·
+  <a href="llms.txt">llms.txt</a>
+</p>
+
+</div>
 
 ---
 
-## Key Capabilities
-
-- **Gemini Web Connected Apps Native**: Streamable HTTP (`2025-11-25`..`2025-03-26`, `GET /mcp -> 405`), embedded **OAuth 2.1 + PKCE (`S256`) + RFC 7591 DCR** with non-rotating persistent refresh tokens, 6-digit Setup PIN approval, and explicit confirmation annotations.
-- **Minimal 12-Tool Harness Across Any Local Directory**: `Read`, `Write`, `Edit`, `Glob`, `Grep` (in-process ripgrep), `Bash` (auto-OS shell + persistent `cd`/`cwd` + `<45s` auto-background), `Monitor` (cursor-based long-poll), `RepoMap` (native 8-language Tree-sitter AST + IDF PageRank + Okapi BM25 / dense RRF), `Skill` (global + dynamic per-CWD `SKILL.md`), `snip` (RTK compaction + spillover slicer + working-memory notes), `ToolSearch` (downstream local MCP aggregator + deferred utilities), and `Agent` (local-first subagent loop + git worktree isolation).
-- **Streamlined Arrow-Key Setup & Zero-Admin Tunneling**: `laca setup` uses `↑`/`↓` + `Enter` menus for **Tunnel provider** (`Tailscale Funnel` / `Cloudflare Tunnel` / `None`), **Relax Gemini Web confirmations**, and **Start now?** — automatically provisioning rootless Tailscale Funnel (with sleep/wake watchdog) or Cloudflared HTTP/2 fallback.
+> **TL;DR (What is LACA?)**: **LACA** (`laca-mcp`, short for *Local Agentic Coding Assistant MCP*) is a free-for-personal-use program you run on Windows, macOS, or Linux. It lets **Gemini Web** (`gemini.google.com`) safely read files, search folders, edit code, run terminal commands, and use your local AI skills on your own computer. It includes its own secure login system (OAuth 2.1 with a 6-digit PIN), sets up a safe HTTPS connection (Tailscale Funnel or Cloudflare Tunnel), and works with local MCP apps like Antigravity CLI, Claude Code, and Codex.
 
 ---
 
-## Quick Start (No Rust Required)
+## Non-Commercial License Notice
 
+**LACA is free to read, use, modify, and share for personal, educational, research, and community purposes only.**
+Commercial use is not allowed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**. See [LICENSE](LICENSE) for full terms and commercial inquiry instructions.
+
+---
+
+## Who This Guide Is For
+
+You do **not** need to be a programmer or know Rust to follow the setup below. Every word of jargon is explained in plain English, and you can jump straight to the [Glossary for Beginners](#glossary-for-beginners) anytime.
+
+---
+
+## How It Works
+
+<p align="center">
+  <img src="assets/how-it-works.svg" alt="Four beginner steps: create a free Tailscale account, install LACA, open the local dashboard to copy the URL and PIN, and paste them into Gemini Web" width="100%" />
+</p>
+
+Normally, Gemini Web only sees what you paste into the chat box. **LACA** acts like a locked bridge between Google's Gemini website and your computer:
+
+1. A free tunnel (**Tailscale Funnel** or **Cloudflare Tunnel**) gives your computer a temporary or permanent `https://...` address without changing your home Wi-Fi router settings.
+2. **LACA** sits behind that address and blocks everyone who does not have your **OAuth 2.1 login token** (approved with a **6-digit PIN** that only you can see on your own screen).
+3. Once connected, Gemini Web can call **13 built-in tools** (grouped and batched so requests stay fast and avoid timeouts) to help you inspect projects, write or fix files, and run commands.
+
+<p align="center">
+  <img src="assets/architecture.svg" alt="LACA architecture showing Gemini Web connecting through Tailscale Funnel or Cloudflared HTTP/2 into the OAuth 2.1 gate, isolated loopback control plane, and 13-tool batch harness" width="100%" />
+</p>
+
+---
+
+## Complete Beginner Setup Guide
+
+Plan for about **5 to 10 minutes** the first time. After setup, you only need to run `laca start` (or turn on autostart so it launches when your computer turns on).
+
+### What You Need Before Starting
+
+- A computer running **Windows 10/11**, **macOS**, or **Linux**.
+- A **Google account** that can open **[gemini.google.com](https://gemini.google.com)** (with Connected Apps / Developer Mode available).
+- Either:
+  - A free **[Tailscale](https://tailscale.com)** account *(recommended: keeps the same web address every time)*, **OR**
+  - **No extra account at all** using **Cloudflare Tunnel** *(gives a temporary web address that changes each time you restart)*.
+
+---
+
+### Step 1: Set Up Tailscale (Skip This Step If Using Cloudflare Tunnel)
+
+**What is Tailscale?** It is a free networking app that lets your computer create a secure `https://...ts.net` web address so Gemini Web can reach LACA safely, without opening ports on your home router.
+
+1. **Create a free Tailscale account.**
+   Go to [tailscale.com](https://tailscale.com) and click **Get started** (you can sign in with Google, GitHub, Microsoft, or email).
+2. **Install Tailscale on your computer** *(optional, recommended for beginners)*.
+   Download the installer for Windows, macOS, or Linux from [tailscale.com/download](https://tailscale.com/download), open it, and sign in.
+   - *Tip:* Even if you skip installing the desktop app, `laca setup` can automatically download a portable Tailscale copy into your user folder without asking for administrator rights.
+3. **Turn on HTTPS Certificates (one-time switch).**
+   - Open the [Tailscale DNS Admin page](https://login.tailscale.com/admin/dns).
+   - Scroll to **HTTPS Certificates** and click **Enable HTTPS**.
+   - Make sure **MagicDNS** is turned on (it is enabled by default for new accounts).
+4. **Allow Tailscale Funnel when prompted.**
+   - When LACA starts Tailscale Funnel for the first time, if Funnel is not yet allowed on your account, LACA opens the exact Tailscale admin page in your browser so you can click **Enable** once.
+   - *Not sure if it worked?* You can always double-check on the [Tailscale Access Controls page](https://login.tailscale.com/admin/acls).
+
+---
+
+### Step 2: Install LACA on Your Computer
+
+Open your terminal app:
+- **Windows:** Press the **Start** key, type `PowerShell`, and press **Enter**.
+- **macOS:** Press `Command + Space`, type `Terminal`, and press **Enter**.
+- **Linux:** Open your **Terminal** application.
+
+Then copy and paste **one** of the options below.
+
+#### Option A: One-Line Installer (Easiest, No Rust Required)
+
+> **Note:** Prebuilt installers download the latest tagged GitHub Release. If a release binary has not been published yet on the [Releases page](https://github.com/RizkySugiharto/laca-mcp/releases), use **Option B (Build from Source)** right below.
+
+**Windows (PowerShell):**
 ```powershell
-# Windows (PowerShell)
-irm https://raw.githubusercontent.com/<owner>/<repo>/main/install/install.ps1 | iex
-laca setup
+irm https://raw.githubusercontent.com/RizkySugiharto/laca-mcp/main/install/install.ps1 | iex
 ```
 
+**macOS / Linux:**
 ```sh
-# macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/install/install.sh | sh
-laca setup
+curl -fsSL https://raw.githubusercontent.com/RizkySugiharto/laca-mcp/main/install/install.sh | sh
 ```
 
-Or run via `npx` (Node.js >= 18):
-
+**Or with Node.js >= 18 (`npx`):**
 ```sh
 npx laca-mcp setup
 ```
 
-Then paste the printed `https://<your-node>.ts.net/mcp` URL into **https://gemini.google.com/devmode** (leave Client ID/Secret blank) and approve with the 6-digit PIN printed in your terminal or shown at `http://127.0.0.1:3789/`.
+#### Option B: Build from Source (Works Anytime)
+
+If you want to compile LACA directly from this repository:
+
+1. Install Rust from [rustup.rs](https://rustup.rs) (one-time installer).
+2. Install [Git](https://git-scm.com/downloads) if you do not have it yet.
+3. Run:
+   ```sh
+   git clone https://github.com/RizkySugiharto/laca-mcp.git
+   cd laca-mcp
+   cargo build --release
+   ```
+4. Your ready-to-run program is at:
+   - Windows: `target\release\laca.exe`
+   - macOS / Linux: `target/release/laca`
 
 ---
 
-## Documentation
+### Step 3: Run the 3-Question Setup Wizard
 
-Browse the full documentation hub in **[docs/README.md](docs/README.md)**:
-
-- **User & Operator Guides**:
-  - [Getting Started](docs/getting-started.md) — installation, 3-step interactive setup, verification, OS autostart
-  - [Gemini Web Setup Guide](docs/gemini-web-setup.md) — Developer Mode / Connected Apps OAuth 2.1 linking, `Sync schema`, confirmation modes
-  - [Configuration & CLI Reference](docs/configuration.md) — all subcommands, `config.toml` defaults, env vars, local `stdio` config
-  - [Troubleshooting](docs/troubleshooting.md) — `case 1005`/`1178`/`1280`, tunnels, OAuth PIN, broad-root & stale-read guardrails
-- **Architecture & Engineering**:
-  - [CONTEXT.md](CONTEXT.md) — canonical domain model, ubiquitous language, actors, invariants, and module seams
-  - [Architecture Overview](docs/architecture.md) — topology diagram, crate layout, request lifecycles, concurrency model
-  - [12-Tool Harness Reference](docs/tools-reference.md) — exact schemas, bounds, annotations, and deferred built-ins
-  - [MCP & OAuth 2.1 Protocols](docs/protocols-oauth-mcp.md) — wire sequence, route table, RFC 9728/8414/7591 details
-  - [Tunneling Engine](docs/tunneling.md) — Tailscale Funnel userspace state machine, watchdog, Cloudflared HTTP/2
-  - [RepoMap, Hybrid RAG & Skills](docs/rag-repomap-skills.md) — Tree-sitter + PageRank + BM25/RRF, two-tier `SKILL.md`, RTK spillover
-  - [Security Model](docs/security-model.md) — public-tunnel threat model, loopback control plane, `PathGuard`
-  - [Reverse-Engineering Findings](docs/reverse-engineering.md) — empirical findings from Gemini Web, OpenClaude, Antigravity CLI, and 9Router
-  - [Architecture Decision Records](docs/adr/README.md) — `ADR-0001` through `ADR-0009`
-
----
-
-## Building & Testing from Source
+In the same terminal window, run:
 
 ```sh
-cargo test
-cargo build --release
-# Single standalone binary: target/release/laca (or target\release\laca.exe)
+laca setup
 ```
+
+*(If you built from source without copying `laca` onto your `PATH`, run `.\target\release\laca.exe setup` on Windows or `./target/release/laca setup` on macOS/Linux.)*
+
+Use your **Up / Down arrow keys** and press **Enter** to answer three simple questions:
+
+| Question | Recommended Choice | What It Means |
+| :--- | :--- | :--- |
+| **1. Select tunnel provider** | **Tailscale Funnel** | Gives you a permanent `https://<name>.ts.net/mcp` address. Choose **Cloudflare Tunnel** if you want zero accounts (temporary address), or **None** for local-only testing. |
+| **2. Relax Gemini Web confirmation popups?** | **No** *(Safer)* | Gemini Web asks for your approval before editing files or running terminal commands. Choose **Yes** only if you trust every prompt on your personal PC. |
+| **3. Start server & tunnel now?** | **Yes** | Starts LACA right away and opens your private local dashboard in your browser. |
+
+---
+
+### Step 4: Open Your Local Dashboard (Copy Your URL and 6-Digit PIN)
+
+For your safety, **LACA hides your web address, 6-digit PIN, and file paths inside the terminal window.**
+
+Instead, your browser opens your private **Loopback Control Plane** (only visible on your own computer, usually `http://127.0.0.1:3789/`):
+
+<p align="center">
+  <img src="assets/dashboard-preview.svg" alt="Preview of the LACA loopback-only control plane dashboard showing masked MCP URL, masked 6-digit Approval PIN, status KPI strip, and event log" width="100%" />
+</p>
+
+On that page:
+1. Wait until the top-right badge turns green (**`TAILSCALE: RUNNING`** or **`CLOUDFLARED: RUNNING`**).
+2. Under **MCP Endpoint URL**, click **Copy** (the eye icon reveals it if you want to check it).
+3. Under **OAuth 2.1 Approval PIN**, keep the tab open or click **Copy** so you have the 6 digits ready.
+
+> **Privacy check:** Anyone outside your computer who visits your tunnel's main page `/` or `/api/local/*` gets blocked with `403 Forbidden`. Only your own computer can open the dashboard.
+
+---
+
+### Step 5: Connect LACA to Gemini Web
+
+1. Open **[gemini.google.com/devmode](https://gemini.google.com/devmode)** (or **Settings -> Connected Apps -> Custom** in Gemini Web).
+2. Click **Create new** (or **Connect to an MCP server**).
+3. Type a friendly name such as `My Computer (LACA)`.
+4. Paste your **MCP Endpoint URL** (make sure it ends with `/mcp`, like `https://your-device.ts.net/mcp`).
+5. **Leave Client ID and Client Secret blank.** LACA configures OAuth 2.1 automatically.
+6. Click **Connect**.
+7. A secure approval popup appears: enter your **6-digit LACA Approval PIN** and click **Approve Access**.
+8. Open the **Tool Schemas** tab in Developer Mode to verify all **13 tools** appear.
+
+---
+
+### Step 6: Try Your First Prompt
+
+Start a new chat on Gemini Web with your LACA connector enabled and try a safe read-only prompt:
+
+> "Use `RepoMap` on `C:/Users/me/projects/my-app` (replace with your folder path) and explain what this project does in plain English."
+
+Or ask it to list your local skills:
+
+> "Use `Skill` to search my local skills for documentation or testing guides."
+
+---
+
+### Optional: Start LACA Automatically When You Log In
+
+```sh
+laca autostart enable
+laca autostart status
+```
+
+To turn it off later:
+
+```sh
+laca autostart disable
+```
+
+---
+
+## Using LACA with Local Coding Apps (No Tunnel Needed)
+
+LACA also works directly with local tools such as **Antigravity CLI**, **Claude Code**, **OpenClaude**, and **Codex** over standard input/output (`stdio`). No Tailscale account or internet tunnel is needed:
+
+```json
+{
+  "mcpServers": {
+    "laca": {
+      "command": "laca",
+      "args": ["stdio"]
+    }
+  }
+}
+```
+
+See [docs/configuration.md](docs/configuration.md) for all CLI flags, `config.toml` settings, and environment variables.
+
+---
+
+## What LACA Can Do
+
+### The 13-Tool Hybrid Batch Harness
+
+Gemini Web limits how many tool calls it can make per turn and enforces a ~60-second timeout. LACA keeps its surface frozen at **13 flat, batched tools** so tasks finish in fewer round trips and long jobs move to the background cleanly:
+
+| Tool | Plain-English Role | Safety Mode (Default) |
+| :--- | :--- | :--- |
+| **`Batch`** | Run up to 25 steps (reads in parallel, edits sequentially) in **1 call** | Asks confirmation |
+| **`Read`** | Read 1 file or up to 16 files at once with line numbers and dedup | Read-only (auto-runs) |
+| **`Write`** | Create or overwrite 1 to 20 files with automatic undo backups | Asks confirmation |
+| **`Edit`** | Make targeted text replacements (up to 30 edits) with diff output | Asks confirmation |
+| **`Glob`** | Find files quickly by name pattern (respects `.gitignore`) | Read-only (auto-runs) |
+| **`Grep`** | Search text inside files using built-in parallel ripgrep | Read-only (auto-runs) |
+| **`Bash`** | Run terminal commands (auto-backgrounds long jobs before timeout) | Asks confirmation |
+| **`Monitor`** | Start, poll, list, or stop background jobs and async agents | Asks confirmation |
+| **`RepoMap`** | Build a smart code outline using Tree-sitter (8 languages) + RAG | Read-only (auto-runs) |
+| **`Skill`** | Search and load local `SKILL.md` instruction guides | Read-only (auto-runs) |
+| **`snip`** | Inspect long truncated outputs and save working-memory notes | Read-only (auto-runs) |
+| **`ToolSearch`** | Run extra built-ins (`git_status`, `git_diff`, `file_undo`, `web_fetch`) and other local MCP servers | External / ask |
+| **`Agent`** | Run a focused local helper subagent (with optional git worktree isolation) | Asks confirmation |
+
+Full parameter documentation lives in [docs/tools-reference.md](docs/tools-reference.md).
+
+### Why Compare LACA to Manual Copy-Paste or Generic MCP Bridges?
+
+| Feature | Manual Copy-Paste | Basic Local MCP Server | LACA (`laca-mcp`) |
+| :--- | :--- | :--- | :--- |
+| Works with Gemini Web (`gemini.google.com`) | Manual only | Usually fails (`localhost` blocked) | Built-in HTTPS tunnel + OAuth 2.1 DCR |
+| Setup difficulty | High (lots of pasting) | Often requires manual ngrok/reverse proxy | 3-question arrow-key `laca setup` |
+| Rust / Node / Python runtime required | None | Often requires Node or Python | Single static Rust binary |
+| Handles Gemini Web ~60s timeout | N/A | Often times out on long builds | `<=48s` cap + auto-backgrounding to `Monitor` |
+| Security boundary | Manual | Often lacks PIN consent or proxy header checks | OAuth 2.1 + PKCE S256 + 6-digit PIN + `403` tunnel isolation |
+| Codebase awareness | Paste whole files | Basic file read only | 8-language Tree-sitter RepoMap + PageRank + BM25 |
+| Output compaction | Manual trimming | Context floods quickly | Built-in RTK compaction + `snip` spillover notes |
+
+---
+
+## Security at a Glance
+
+Because LACA links a cloud website to your computer, defense-in-depth is built into every layer:
+
+- **OAuth 2.1 + PKCE (`S256`) + 6-Digit Approval PIN**: Every remote `/mcp` request requires a valid Bearer token verified in constant time. New clients must pass your 6-digit PIN.
+- **Strict Loopback Control Plane**: Your dashboard (`/`) and admin APIs (`/api/local/*`) return `403 Forbidden` to any request coming through a tunnel, proxy header, or non-localhost address.
+- **Redacted Terminal Output**: CLI commands never print MCP URLs, dashboard URLs, Approval PINs, OAuth secrets, tunnel login URLs, or personal file paths.
+- **PathGuard Protection**: Blocks access to `oauth_state.json`, its temp files, and special OS devices (`/dev/*`, `/proc/*`, raw Windows device paths).
+- **Read-Before-Edit + Undo Stack**: Prevents blind overwrites of changed files and keeps the last 50 snapshots for rollback via `ToolSearch(invoke_tool="builtin__file_undo")`.
+- **Confirmation Cards by Default**: Mutating tools ask for your approval in Gemini Web unless you intentionally enable relaxed mode.
+- **One-Click Revoke All**: Open your local dashboard and click **Revoke All** to disconnect every client and rotate your PIN instantly.
+
+Read the full threat model in [docs/security-model.md](docs/security-model.md) and report vulnerabilities privately via [SECURITY.md](SECURITY.md).
+
+---
+
+## Troubleshooting Quick Fixes
+
+| Problem / Error | Likely Cause | Fix |
+| :--- | :--- | :--- |
+| Gemini Web shows **`case 1005`** | Used `http://127.0.0.1` or `localhost` instead of public HTTPS | Run `laca setup` with **Tailscale Funnel** or **Cloudflare Tunnel**, and paste the `https://.../mcp` URL |
+| `laca` command not found | Binary folder is not on your `PATH` yet | Close and reopen your terminal, or run `target\release\laca.exe` / `./target/release/laca` directly |
+| Tailscale Funnel link will not start | HTTPS Certificates or Funnel not enabled on your tailnet | Visit [login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns) to turn on **HTTPS Certificates**, then retry `laca start` |
+| Changed confirmation mode or updated `laca`, but Gemini Web behaves the old way | Gemini Web caches tool schemas | Open [gemini.google.com/devmode](https://gemini.google.com/devmode) and click **Sync schema** |
+| Lost track of your PIN or URL | Terminal output is redacted for security | Open your local dashboard at `http://127.0.0.1:3789/` and click the eye icon or **Copy** |
+| Installer returns HTTP 404 | No GitHub Release binary published yet | Build from source using [Option B](#option-b-build-from-source-works-anytime) |
+
+More fixes (including `case 1178` and `case 1280`): [docs/troubleshooting.md](docs/troubleshooting.md).
+
+---
+
+## FAQ
+
+### Is LACA free to use?
+Yes, for **personal, educational, research, and noncommercial community use** under the [PolyForm Noncommercial License 1.0.0](LICENSE). Commercial use is not permitted without written permission from the author.
+
+### Does LACA work on Gemini Web free and paid plans?
+LACA works wherever **Gemini Web Developer Mode / Connected Apps** lets you add a custom remote MCP server over HTTPS with OAuth 2.1. Check [gemini.google.com/devmode](https://gemini.google.com/devmode) on your Google account.
+
+### Do I have to use Tailscale?
+No. **Tailscale Funnel** is recommended because it gives you a stable `https://<your-node>.ts.net/mcp` URL. If you prefer not to create any account, choose **Cloudflare Tunnel** during `laca setup` (note that Quick Tunnel URLs change when restarted). For local apps like Claude Code or Antigravity CLI, choose **None** or use `laca stdio`.
+
+### Can Gemini Web delete everything on my computer?
+By default, Gemini Web shows a **confirmation card** before LACA edits files, writes files, or runs shell commands (`security.trust_annotations = false`). LACA also includes a destructive shell blocklist, read-before-edit checks, and a 50-snapshot undo stack. Because shell commands still run with your normal user permissions, review confirmation cards carefully and avoid connecting untrusted prompts.
+
+### Does LACA send my files to anyone other than Gemini Web when I ask?
+No. LACA runs locally on your computer with zero telemetry or third-party analytics servers. Files are only read and returned to the MCP client you explicitly authorized (such as Gemini Web) when you ask a question or approve a tool call.
+
+### Why does the dashboard hide my URL and PIN behind dots?
+To prevent accidental leaks when you share screenshots, stream your screen, or copy logs into a bug report. Click the eye icon to view them or click **Copy** to copy the real value directly.
+
+### Can I update LACA without losing my Gemini Web connection?
+Yes. LACA stores your OAuth tokens, active sessions, and `config.toml` in your user data directory (`%APPDATA%\laca` on Windows or `~/.laca` on macOS/Linux) and reuses persistent non-rotating refresh tokens. After upgrading, click **Sync schema** in Gemini Web Developer Mode so it picks up any updated tool descriptions.
+
+---
+
+## Glossary for Beginners
+
+- **MCP (Model Context Protocol):** An open standard that lets AI apps like Gemini Web safely talk to external tools and local files.
+- **Tailscale Funnel:** A free Tailscale feature that gives your computer a secure `https://...ts.net` address so Google's servers can reach LACA without router setup.
+- **Cloudflare Tunnel:** An alternative free HTTPS tunnel (`*.trycloudflare.com`) that requires no account for quick testing.
+- **OAuth 2.1:** The standard login protocol that lets you grant Gemini Web access without sharing passwords.
+- **Loopback / `127.0.0.1`:** A private network address that only works on your own computer; outsiders on the internet cannot open it.
+- **Stdio Mode:** Connecting two programs on the same computer directly (no internet tunnel needed).
+- **Skill (`SKILL.md`):** A plain-text instruction file teaching an AI agent how to handle a specific task or project workflow.
+
+---
+
+## Documentation Hub
+
+| Guide | What You Will Find |
+| :--- | :--- |
+| [docs/README.md](docs/README.md) | Complete documentation index |
+| [docs/getting-started.md](docs/getting-started.md) | Quick install, setup wizard, verification, OS autostart |
+| [docs/gemini-web-setup.md](docs/gemini-web-setup.md) | Connected Apps / Developer Mode OAuth 2.1 guide |
+| [docs/tools-reference.md](docs/tools-reference.md) | Full reference for all 13 tools and deferred built-ins |
+| [docs/configuration.md](docs/configuration.md) | CLI commands, `config.toml`, env vars, stdio config |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | Error codes (`1005`, `1178`, `1280`), tunnels, OAuth fixes |
+| [docs/architecture.md](docs/architecture.md) | System topology, crate layout, concurrency, release matrix |
+| [docs/protocols-oauth-mcp.md](docs/protocols-oauth-mcp.md) | Streamable HTTP, RFC 9728/8414/7591, PKCE, refresh tokens |
+| [docs/tunneling.md](docs/tunneling.md) | Tailscale Funnel state machine, watchdog, Cloudflared |
+| [docs/rag-repomap-skills.md](docs/rag-repomap-skills.md) | Tree-sitter RepoMap, PageRank, BM25/RRF, RTK spillover |
+| [docs/security-model.md](docs/security-model.md) | Threat model, `is_strict_local_request`, `PathGuard` |
+| [docs/adr/README.md](docs/adr/README.md) | Architecture Decision Records (`ADR-0001` to `ADR-0011`) |
+| [CONTEXT.md](CONTEXT.md) | Canonical domain model and invariants |
+| [AGENTS.md](AGENTS.md) | Rules and workflows for AI coding agents |
+| [llms.txt](llms.txt) | Machine-readable index for AI search engines and LLMs |
+
+---
+
+## Contributing & Community
+
+Contributions that align with personal, educational, and community use are welcome. Please read:
+
+- [CONTRIBUTING.md](CONTRIBUTING.md)
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- [SECURITY.md](SECURITY.md)
+
+## License & Citation
+
+- **License:** [PolyForm Noncommercial License 1.0.0](LICENSE). Copyright (c) 2026 Rizky Sugiharto. Commercial use is prohibited without separate permission.
+- **Citation:** See [CITATION.cff](CITATION.cff) if you reference LACA in articles, guides, or research.

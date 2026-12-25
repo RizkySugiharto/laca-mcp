@@ -6,7 +6,7 @@ import path from 'node:path';
 import https from 'node:https';
 
 const VERSION = process.env.LACA_VERSION || '0.1.0';
-const REPO = process.env.LACA_REPO || 'local-agentic-coding-assistant-mcp';
+const REPO = process.env.LACA_REPO || 'RizkySugiharto/laca-mcp';
 
 function platformTarget() {
   const p = process.platform;
@@ -15,8 +15,8 @@ function platformTarget() {
   if (p === 'win32' && a === 'arm64') return { target: 'aarch64-pc-windows-msvc', ext: 'zip', bin: 'laca.exe' };
   if (p === 'darwin' && a === 'arm64') return { target: 'aarch64-apple-darwin', ext: 'tar.gz', bin: 'laca' };
   if (p === 'darwin' && a === 'x64') return { target: 'x86_64-apple-darwin', ext: 'tar.gz', bin: 'laca' };
-  if (p === 'linux' && a === 'x64') return { target: 'x86_64-unknown-linux-musl', ext: 'tar.gz', bin: 'laca' };
-  if (p === 'linux' && a === 'arm64') return { target: 'aarch64-unknown-linux-musl', ext: 'tar.gz', bin: 'laca' };
+  if (p === 'linux' && a === 'x64') return { target: 'x86_64-unknown-linux-gnu', ext: 'tar.gz', bin: 'laca' };
+  if (p === 'linux' && a === 'arm64') return { target: 'aarch64-unknown-linux-gnu', ext: 'tar.gz', bin: 'laca' };
   throw new Error(`Unsupported platform: ${p}/${a}`);
 }
 

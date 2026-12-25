@@ -1,0 +1,61 @@
+name: Bug Report
+description: Report a crash, connection error, or unexpected behavior in laca.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please **redact** any real Tailscale URLs, OAuth tokens, Approval PINs, or personal usernames/paths before submitting.
+        For security vulnerabilities, use **Private Vulnerability Reporting** under the Security tab instead.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Plain-language description of the problem (screenshots welcome if redacted).
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Installed via ...
+        2. Ran `laca setup` and chose ...
+        3. Connected Gemini Web and asked ...
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 / 10 (x64)
+        - Windows (ARM64)
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (x64)
+        - Linux (ARM64)
+    validations:
+      required: true
+  - type: dropdown
+    id: tunnel
+    attributes:
+      label: Tunnel Provider
+      options:
+        - Tailscale Funnel (auto / rootless)
+        - Tailscale Funnel (existing system app)
+        - Cloudflare Tunnel
+        - None / Local stdio only
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: laca Version
+      placeholder: "e.g. 0.1.0"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted error message or logs
+      render: text

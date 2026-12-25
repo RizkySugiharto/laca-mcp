@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" role="img" aria-label="Preview of the LACA loopback-only control plane dashboard (masked secrets, sample data)">
+  <rect width="1200" height="560" fill="#0f0f0f"/>
+  <rect x="1" y="1" width="1198" height="558" fill="#0f0f0f" stroke="#272727"/>
+
+  <!-- Topbar -->
+  <rect x="0" y="0" width="1200" height="62" fill="#0a0a0a"/>
+  <line x1="0" y1="62" x2="1200" y2="62" stroke="#272727"/>
+  <rect x="28" y="15" width="32" height="32" fill="#ff7a1a"/>
+  <path d="M36 22 H42 V36 H52 V41 H36 Z" fill="#0f0f0f"/>
+  <rect x="46" y="22" width="6" height="6" fill="#f3f2ed"/>
+  <text x="72" y="34" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="15" font-weight="800" letter-spacing="0.5">LACA</text>
+  <text x="122" y="34" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11" letter-spacing="1.2">LOOPBACK CONTROL PLANE</text>
+
+  <rect x="936" y="18" width="68" height="26" fill="#151515" stroke="#272727"/>
+  <text x="970" y="35" text-anchor="middle" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">V0.1.0</text>
+
+  <rect x="1016" y="18" width="156" height="26" fill="#0d2114" stroke="#1f5c35"/>
+  <circle cx="1032" cy="31" r="3.5" fill="#4ade80"/>
+  <text x="1044" y="35" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11" font-weight="700">TAILSCALE: RUNNING</text>
+
+  <!-- Hero Grid -->
+  <!-- Left Card: Endpoint URL -->
+  <g transform="translate(28, 84)">
+    <rect width="564" height="206" fill="#151515" stroke="#404040"/>
+    <rect x="0" y="0" width="6" height="6" fill="#ff7a1a"/>
+    <rect x="558" y="0" width="6" height="6" fill="#ff7a1a"/>
+    <text x="24" y="38" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="24" font-weight="700">Control Plane</text>
+    <text x="24" y="59" fill="#a3a29c" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12">Paste your MCP endpoint into Gemini Web. Blocked from public tunnels.</text>
+
+    <text x="24" y="96" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10" letter-spacing="1.2">MCP ENDPOINT URL (MASKED BY DEFAULT)</text>
+    <text x="540" y="96" text-anchor="end" fill="#ff7a1a" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">PUBLIC HTTPS TUNNEL</text>
+
+    <rect x="24" y="108" width="388" height="44" fill="#0a0a0a" stroke="#404040"/>
+    <text x="40" y="135" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15" letter-spacing="2">••••••••••••••••••••••••••</text>
+
+    <rect x="420" y="108" width="44" height="44" fill="#0a0a0a" stroke="#404040"/>
+    <circle cx="442" cy="130" r="6" fill="none" stroke="#a3a29c" stroke-width="1.5"/>
+    <circle cx="442" cy="130" r="2" fill="#a3a29c"/>
+
+    <rect x="472" y="108" width="68" height="44" fill="#f3f2ed"/>
+    <text x="506" y="134" text-anchor="middle" fill="#0f0f0f" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11" font-weight="700">COPY</text>
+
+    <text x="24" y="180" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">● Tailscale Funnel active at [hidden]</text>
+  </g>
+
+  <!-- Right Card: PIN -->
+  <g transform="translate(608, 84)">
+    <rect width="564" height="206" fill="#151515" stroke="#404040"/>
+    <rect x="0" y="0" width="6" height="6" fill="#ff7a1a"/>
+    <rect x="558" y="0" width="6" height="6" fill="#ff7a1a"/>
+    <text x="24" y="34" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10" letter-spacing="1.2">OAUTH 2.1 APPROVAL PIN</text>
+    <text x="540" y="34" text-anchor="end" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">6 DIGITS</text>
+
+    <rect x="24" y="48" width="290" height="58" fill="#0a0a0a" stroke="#ff7a1a"/>
+    <text x="169" y="88" text-anchor="middle" fill="#ff7a1a" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="30" font-weight="700" letter-spacing="10">••••••</text>
+
+    <rect x="324" y="48" width="58" height="58" fill="#0a0a0a" stroke="#404040"/>
+    <text x="353" y="81" text-anchor="middle" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">SHOW</text>
+
+    <rect x="390" y="48" width="70" height="58" fill="#151515" stroke="#404040"/>
+    <text x="425" y="81" text-anchor="middle" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10" font-weight="700">COPY</text>
+
+    <rect x="468" y="48" width="72" height="58" fill="#151515" stroke="#404040"/>
+    <text x="504" y="81" text-anchor="middle" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10" font-weight="700">ROTATE</text>
+
+    <line x1="24" y1="130" x2="540" y2="130" stroke="#272727"/>
+    <text x="24" y="154" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">FILESYSTEM</text>
+    <text x="24" y="176" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" font-weight="600">ANY DIRECTORY</text>
+
+    <text x="206" y="154" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">CONFIRMATIONS</text>
+    <text x="206" y="176" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" font-weight="600">STANDARD (SAFE)</text>
+
+    <text x="400" y="154" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">DEFAULT SHELL</text>
+    <text x="400" y="176" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" font-weight="600">auto</text>
+  </g>
+
+  <!-- KPI Strip -->
+  <g transform="translate(28, 308)">
+    <rect width="1144" height="94" fill="#151515" stroke="#404040"/>
+    <line x1="286" y1="0" x2="286" y2="94" stroke="#272727"/>
+    <line x1="572" y1="0" x2="572" y2="94" stroke="#272727"/>
+    <line x1="858" y1="0" x2="858" y2="94" stroke="#272727"/>
+
+    <text x="22" y="26" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10" letter-spacing="1.2">ACTIVE TOKENS</text>
+    <text x="264" y="26" text-anchor="end" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">K.01</text>
+    <text x="22" y="64" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="30" font-weight="700">1</text>
+    <text x="22" y="82" fill="#7b7a74" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="11">OAuth 2.1 connected client</text>
+
+    <text x="308" y="26" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10" letter-spacing="1.2">LOCAL SKILLS</text>
+    <text x="550" y="26" text-anchor="end" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">K.02</text>
+    <text x="308" y="64" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="30" font-weight="700">42</text>
+    <text x="308" y="82" fill="#7b7a74" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="11">Global + project SKILL.md</text>
+
+    <text x="594" y="26" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10" letter-spacing="1.2">DOWNSTREAM MCPS</text>
+    <text x="836" y="26" text-anchor="end" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">K.03</text>
+    <text x="594" y="64" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="30" font-weight="700">4</text>
+    <text x="594" y="82" fill="#4ade80" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="11">4 ready via ToolSearch</text>
+
+    <text x="880" y="26" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10" letter-spacing="1.2">BACKGROUND TASKS</text>
+    <text x="1122" y="26" text-anchor="end" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">K.04</text>
+    <text x="880" y="64" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="30" font-weight="700">0</text>
+    <text x="880" y="82" fill="#7b7a74" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="11">0 running</text>
+  </g>
+
+  <!-- Tabs + Table -->
+  <g transform="translate(28, 420)">
+    <rect width="1144" height="114" fill="#151515" stroke="#404040"/>
+    <rect x="0" y="0" width="1144" height="40" fill="#0a0a0a"/>
+    <line x1="0" y1="40" x2="1144" y2="40" stroke="#272727"/>
+    <line x1="0" y1="40" x2="128" y2="40" stroke="#ff7a1a" stroke-width="2"/>
+    <text x="20" y="25" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11" font-weight="700">EVENTS 2</text>
+    <text x="148" y="25" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">SKILLS 42</text>
+    <text x="268" y="25" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">TASKS &amp; SESSIONS</text>
+    <text x="430" y="25" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">OAUTH &amp; MCPS</text>
+
+    <text x="20" y="66" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">200</text>
+    <text x="72" y="66" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">mcp.tools/list</text>
+    <text x="240" y="66" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">Returned 13-tool hybrid batch harness schema to Gemini Web</text>
+
+    <line x1="0" y1="80" x2="1144" y2="80" stroke="#222222"/>
+    <text x="20" y="102" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">200</text>
+    <text x="72" y="102" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">oauth.token</text>
+    <text x="240" y="102" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">Issued PKCE S256 access token + persistent refresh token</text>
+  </g>
+</svg>

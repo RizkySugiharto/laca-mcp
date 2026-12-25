@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="How to set up LACA in 4 beginner steps">
+  <defs>
+    <pattern id="dots" x="0" y="0" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#232323"/>
+    </pattern>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="320" fill="#0f0f0f"/>
+  <rect x="1" y="1" width="1198" height="318" fill="url(#dots)" stroke="#272727" stroke-width="1"/>
+
+  <!-- Corner registration ticks -->
+  <rect x="0" y="0" width="8" height="8" fill="#ff7a1a"/>
+  <rect x="1192" y="0" width="8" height="8" fill="#ff7a1a"/>
+  <rect x="0" y="312" width="8" height="8" fill="#ff7a1a"/>
+  <rect x="1192" y="312" width="8" height="8" fill="#ff7a1a"/>
+
+  <!-- Header -->
+  <text x="40" y="48" fill="#ff7a1a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" letter-spacing="2" font-weight="700">ZERO-TO-WORKING IN 4 STEPS</text>
+  <text x="40" y="76" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="24" font-weight="700">No programming experience required</text>
+
+  <!-- Step 1 -->
+  <g transform="translate(40, 108)">
+    <rect width="254" height="172" fill="#151515" stroke="#404040" stroke-width="1"/>
+    <rect x="0" y="0" width="44" height="28" fill="#ff7a1a"/>
+    <text x="22" y="19" text-anchor="middle" fill="#0f0f0f" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="700">01</text>
+    <text x="58" y="19" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11" letter-spacing="1">TUNNEL ACCOUNT</text>
+    <text x="20" y="64" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="18" font-weight="700">Get Tailscale (Free)</text>
+    <text x="20" y="92" fill="#a3a29c" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="13">Create a free account at</text>
+    <text x="20" y="112" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12">tailscale.com</text>
+    <text x="20" y="136" fill="#7b7a74" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12">Or skip with Cloudflare</text>
+    <text x="20" y="153" fill="#7b7a74" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12">Quick Tunnel (no account).</text>
+  </g>
+
+  <!-- Arrow 1 -->
+  <line x1="294" y1="194" x2="324" y2="194" stroke="#ff7a1a" stroke-width="2"/>
+  <polygon points="324,188 332,194 324,200" fill="#ff7a1a"/>
+
+  <!-- Step 2 -->
+  <g transform="translate(332, 108)">
+    <rect width="254" height="172" fill="#151515" stroke="#404040" stroke-width="1"/>
+    <rect x="0" y="0" width="44" height="28" fill="#ff7a1a"/>
+    <text x="22" y="19" text-anchor="middle" fill="#0f0f0f" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="700">02</text>
+    <text x="58" y="19" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11" letter-spacing="1">INSTALL LACA</text>
+    <text x="20" y="64" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="18" font-weight="700">Run One Command</text>
+    <text x="20" y="92" fill="#a3a29c" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="13">Installs the single Rust</text>
+    <text x="20" y="112" fill="#a3a29c" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="13">binary and starts setup.</text>
+    <rect x="20" y="128" width="214" height="28" fill="#0a0a0a" stroke="#272727"/>
+    <text x="32" y="146" fill="#ff7a1a" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12">$ laca setup</text>
+  </g>
+
+  <!-- Arrow 2 -->
+  <line x1="586" y1="194" x2="616" y2="194" stroke="#ff7a1a" stroke-width="2"/>
+  <polygon points="616,188 624,194 616,200" fill="#ff7a1a"/>
+
+  <!-- Step 3 -->
+  <g transform="translate(624, 108)">
+    <rect width="254" height="172" fill="#151515" stroke="#404040" stroke-width="1"/>
+    <rect x="0" y="0" width="44" height="28" fill="#ff7a1a"/>
+    <text x="22" y="19" text-anchor="middle" fill="#0f0f0f" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="700">03</text>
+    <text x="58" y="19" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11" letter-spacing="1">LOCAL DASHBOARD</text>
+    <text x="20" y="64" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="18" font-weight="700">Copy URL &amp; PIN</text>
+    <text x="20" y="92" fill="#a3a29c" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="13">Browser opens your private</text>
+    <text x="20" y="112" fill="#a3a29c" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="13">local control plane:</text>
+    <rect x="20" y="128" width="214" height="28" fill="#0a0a0a" stroke="#272727"/>
+    <text x="32" y="146" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12">127.0.0.1:3789</text>
+  </g>
+
+  <!-- Arrow 3 -->
+  <line x1="878" y1="194" x2="908" y2="194" stroke="#ff7a1a" stroke-width="2"/>
+  <polygon points="908,188 916,194 908,200" fill="#ff7a1a"/>
+
+  <!-- Step 4 -->
+  <g transform="translate(916, 108)">
+    <rect width="244" height="172" fill="#151515" stroke="#ff7a1a" stroke-width="1.5"/>
+    <rect x="0" y="0" width="44" height="28" fill="#f3f2ed"/>
+    <text x="22" y="19" text-anchor="middle" fill="#0f0f0f" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="700">04</text>
+    <text x="58" y="19" fill="#ff7a1a" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11" letter-spacing="1">GEMINI WEB</text>
+    <text x="20" y="64" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="18" font-weight="700">Paste &amp; Approve</text>
+    <text x="20" y="92" fill="#a3a29c" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="13">Paste the HTTPS /mcp URL</text>
+    <text x="20" y="112" fill="#a3a29c" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="13">in Connected Apps and</text>
+    <text x="20" y="132" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="13" font-weight="600">enter your 6-digit PIN.</text>
+    <text x="20" y="154" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">READY · 13 TOOLS LIVE</text>
+  </g>
+</svg>

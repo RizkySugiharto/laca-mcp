@@ -1,6 +1,6 @@
 # `laca` Documentation
 
-Complete user, operator, and maintainer documentation for **LACA** (`local-agentic-coding-assistant-mcp`) — a single-binary Rust MCP server connecting Gemini Web (and local MCP clients) to your machine with automated Tailscale Funnel tunneling, built-in OAuth 2.1, Tree-sitter RepoMap + hybrid RAG, local Skills, and a 12-tool agentic coding harness.
+Complete user, operator, and maintainer documentation for **LACA** (`local-agentic-coding-assistant-mcp`), a single-binary Rust MCP server connecting Gemini Web (and local MCP clients) to your machine with automated Tailscale Funnel tunneling, built-in OAuth 2.1, Tree-sitter RepoMap + hybrid RAG, local Skills, and a 13-tool hybrid batch harness.
 
 ---
 
@@ -10,7 +10,7 @@ Complete user, operator, and maintainer documentation for **LACA** (`local-agent
 | :--- | :--- |
 | Install `laca` (without installing Rust) and finish your first setup in 2 minutes | [Getting Started](getting-started.md) |
 | Link `laca` to **Gemini Web** (`gemini.google.com/devmode` or Connected Apps) | [Gemini Web Setup Guide](gemini-web-setup.md) |
-| Look up every parameter, limit, and safety annotation for all 12 tools | [12-Tool Harness Reference](tools-reference.md) |
+| Look up every parameter, limit, and safety annotation for all 13 tools | [13-Tool Harness Reference](tools-reference.md) |
 | Configure `config.toml`, CLI flags, environment variables, or OS autostart | [Configuration & CLI Reference](configuration.md) |
 | Fix connection errors (`1005`, `1178`, `1280`), tunnel issues, or tool errors | [Troubleshooting](troubleshooting.md) |
 
@@ -27,4 +27,4 @@ Complete user, operator, and maintainer documentation for **LACA** (`local-agent
 | [RepoMap, Hybrid RAG & Skills](rag-repomap-skills.md) | Explanation | Native Tree-sitter AST, IDF PageRank, Okapi BM25 + dense RRF, global + dynamic per-CWD `SKILL.md`, RTK compaction |
 | [Security Model](security-model.md) | Explanation | Threat model over public HTTPS, OAuth + PIN + redirect allowlist, loopback isolation, `PathGuard`, broad-root guard |
 | [Reverse-Engineering Findings](reverse-engineering.md) | Evidence Record | Empirical findings from Gemini Web, OpenClaude v0.38.0, Antigravity CLI, and 9Router v0.5.128 that shaped `laca` |
-| [Architecture Decision Records](adr/README.md) | ADR Log | 9 numbered ADRs (`ADR-0001` through `ADR-0009`) recording every major architectural decision and trade-off |
+| [Architecture Decision Records](adr/README.md) | ADR Log | 11 numbered ADRs (`ADR-0001` through `ADR-0011`) recording every major architectural decision and trade-off |

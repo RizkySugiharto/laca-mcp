@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="LACA architecture and security boundaries diagram">
+  <defs>
+    <pattern id="grid" x="0" y="0" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#222222"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="420" fill="#0f0f0f"/>
+  <rect x="1" y="1" width="1198" height="418" fill="url(#grid)" stroke="#272727"/>
+  <rect x="0" y="0" width="8" height="8" fill="#ff7a1a"/>
+  <rect x="1192" y="0" width="8" height="8" fill="#ff7a1a"/>
+  <rect x="0" y="412" width="8" height="8" fill="#ff7a1a"/>
+  <rect x="1192" y="412" width="8" height="8" fill="#ff7a1a"/>
+
+  <!-- Title -->
+  <text x="40" y="44" fill="#ff7a1a" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" letter-spacing="2" font-weight="700">SYSTEM ARCHITECTURE &amp; TRUST BOUNDARIES</text>
+  <text x="40" y="70" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="700">How Gemini Web talks safely to your computer</text>
+
+  <!-- Zone: Cloud -->
+  <rect x="40" y="96" width="220" height="270" fill="#151515" stroke="#404040" stroke-dasharray="4 4"/>
+  <text x="56" y="120" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11" letter-spacing="1.5">CLOUD / INTERNET</text>
+  <rect x="60" y="144" width="180" height="90" fill="#0a0a0a" stroke="#f3f2ed" stroke-width="1.2"/>
+  <text x="150" y="176" text-anchor="middle" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="16" font-weight="700">Gemini Web</text>
+  <text x="150" y="198" text-anchor="middle" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">gemini.google.com</text>
+  <text x="150" y="218" text-anchor="middle" fill="#ff7a1a" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">Streamable HTTP + OAuth 2.1</text>
+
+  <rect x="60" y="260" width="180" height="80" fill="#0a0a0a" stroke="#272727"/>
+  <text x="150" y="290" text-anchor="middle" fill="#a3a29c" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="13" font-weight="600">Local Stdio Clients</text>
+  <text x="150" y="310" text-anchor="middle" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">Antigravity · Claude · Codex</text>
+  <text x="150" y="326" text-anchor="middle" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">laca stdio (no tunnel)</text>
+
+  <!-- Tunnel Box -->
+  <line x1="240" y1="189" x2="298" y2="189" stroke="#ff7a1a" stroke-width="2"/>
+  <polygon points="298,183 306,189 298,195" fill="#ff7a1a"/>
+  <text x="273" y="177" text-anchor="middle" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">HTTPS</text>
+
+  <rect x="306" y="144" width="180" height="90" fill="#151515" stroke="#ff7a1a" stroke-width="1.5"/>
+  <text x="396" y="174" text-anchor="middle" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="15" font-weight="700">HTTPS Tunnel</text>
+  <text x="396" y="196" text-anchor="middle" fill="#ff7a1a" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">Tailscale Funnel</text>
+  <text x="396" y="214" text-anchor="middle" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">or Cloudflared HTTP/2</text>
+
+  <!-- Local PC Zone -->
+  <rect x="526" y="96" width="634" height="270" fill="#151515" stroke="#4ade80" stroke-width="1.2"/>
+  <text x="546" y="120" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11" letter-spacing="1.5">YOUR COMPUTER · SINGLE RUST BINARY (laca)</text>
+
+  <!-- Tunnel arrow to OAuth -->
+  <line x1="486" y1="189" x2="546" y2="189" stroke="#ff7a1a" stroke-width="2"/>
+  <polygon points="546,183 554,189 546,195" fill="#ff7a1a"/>
+
+  <!-- Stdio arrow -->
+  <line x1="240" y1="300" x2="546" y2="300" stroke="#404040" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <polygon points="546,294 554,300 546,306" fill="#404040"/>
+  <text x="396" y="290" text-anchor="middle" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">stdin / stdout JSON-RPC</text>
+
+  <!-- Gate 1: OAuth -->
+  <rect x="554" y="144" width="166" height="90" fill="#0a0a0a" stroke="#ff7a1a"/>
+  <text x="637" y="172" text-anchor="middle" fill="#ff7a1a" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11" font-weight="700">POST /mcp</text>
+  <text x="637" y="193" text-anchor="middle" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" font-weight="700">OAuth 2.1 Gate</text>
+  <text x="637" y="213" text-anchor="middle" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">PKCE S256 · 6-Digit PIN</text>
+
+  <!-- Loopback Control Plane -->
+  <rect x="554" y="256" width="166" height="86" fill="#0a0a0a" stroke="#4ade80"/>
+  <text x="637" y="282" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10" font-weight="700">LOCALHOST ONLY</text>
+  <text x="637" y="302" text-anchor="middle" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" font-weight="700">Control Plane UI</text>
+  <text x="637" y="320" text-anchor="middle" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">127.0.0.1:3789/</text>
+  <text x="637" y="334" text-anchor="middle" fill="#f87171" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="9">403 FROM TUNNEL</text>
+
+  <!-- Arrow to Harness -->
+  <line x1="720" y1="189" x2="754" y2="189" stroke="#f3f2ed" stroke-width="1.5"/>
+  <polygon points="754,183 762,189 754,195" fill="#f3f2ed"/>
+
+  <!-- 13-Tool Harness -->
+  <rect x="762" y="144" width="194" height="198" fill="#0a0a0a" stroke="#404040"/>
+  <rect x="762" y="144" width="194" height="26" fill="#ff7a1a"/>
+  <text x="859" y="161" text-anchor="middle" fill="#0f0f0f" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11" font-weight="700">13-TOOL BATCH HARNESS</text>
+  <text x="778" y="192" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">Batch · Read · Write · Edit</text>
+  <text x="778" y="212" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">Glob · Grep · Bash · Monitor</text>
+  <text x="778" y="232" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">RepoMap · Skill · snip</text>
+  <text x="778" y="252" fill="#f3f2ed" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">ToolSearch · Agent</text>
+  <line x1="778" y1="268" x2="940" y2="268" stroke="#272727"/>
+  <text x="778" y="288" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">✓ PathGuard (blocks secrets)</text>
+  <text x="778" y="306" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">✓ Read-before-edit &amp; Undo</text>
+  <text x="778" y="324" fill="#4ade80" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">✓ &lt;=48s auto-background</text>
+
+  <!-- Arrow to Local Resources -->
+  <line x1="956" y1="242" x2="988" y2="242" stroke="#f3f2ed" stroke-width="1.5"/>
+  <polygon points="988,236 996,242 988,248" fill="#f3f2ed"/>
+
+  <!-- Local Resources -->
+  <rect x="996" y="144" width="144" height="58" fill="#0a0a0a" stroke="#272727"/>
+  <text x="1068" y="170" text-anchor="middle" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="700">Files &amp; Shell</text>
+  <text x="1068" y="188" text-anchor="middle" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">Any dir + Git</text>
+
+  <rect x="996" y="214" width="144" height="58" fill="#0a0a0a" stroke="#272727"/>
+  <text x="1068" y="240" text-anchor="middle" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="700">Tree-sitter RAG</text>
+  <text x="1068" y="258" text-anchor="middle" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">8 langs + SKILL.md</text>
+
+  <rect x="996" y="284" width="144" height="58" fill="#0a0a0a" stroke="#272727"/>
+  <text x="1068" y="310" text-anchor="middle" fill="#f3f2ed" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="700">Downstream MCP</text>
+  <text x="1068" y="328" text-anchor="middle" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10">Via ToolSearch</text>
+
+  <!-- Footer legend -->
+  <text x="40" y="394" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">All secrets (MCP URL, 6-digit PIN, OAuth tokens) stay redacted in CLI output and masked behind eye-toggles in the loopback dashboard.</text>
+</svg>

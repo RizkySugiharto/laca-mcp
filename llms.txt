@@ -1,0 +1,27 @@
+# LACA (Local Agentic Coding Assistant MCP)
+
+> A single-binary Rust Model Context Protocol (MCP) server that connects Gemini Web (gemini.google.com) and local stdio MCP clients directly to your computer using embedded OAuth 2.1, automated Tailscale Funnel (or Cloudflare Tunnel), native Tree-sitter RepoMap, local SKILL.md workflows, and a 13-tool hybrid batch coding harness.
+
+Repository: https://github.com/RizkySugiharto/laca-mcp
+License: PolyForm Noncommercial License 1.0.0 (personal, educational, research, and noncommercial community use only; commercial use prohibited)
+
+## Start Here
+
+- [README.md](README.md): Beginner zero-to-working guide (Tailscale setup, install, Gemini Web Connected Apps, FAQ, troubleshooting)
+- [docs/getting-started.md](docs/getting-started.md): Quick installation and 3-step interactive setup wizard
+- [docs/gemini-web-setup.md](docs/gemini-web-setup.md): Connecting Gemini Web via OAuth 2.1 DCR and Developer Mode
+- [docs/tools-reference.md](docs/tools-reference.md): Exact schemas, bounds, and safety annotations for all 13 tools (`Batch`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`, `Monitor`, `RepoMap`, `Skill`, `snip`, `ToolSearch`, `Agent`)
+- [docs/configuration.md](docs/configuration.md): CLI subcommands, `config.toml`, environment variables, and local `stdio` integration
+- [docs/troubleshooting.md](docs/troubleshooting.md): Fixes for Gemini Web `case 1005`/`1178`/`1280`, Tailscale Funnel, and OAuth PIN errors
+
+## Architecture & Security
+
+- [CONTEXT.md](CONTEXT.md): Canonical domain glossary, actors, system invariants, and module seams
+- [AGENTS.md](AGENTS.md): Rules and commands for AI coding agents working in this repository
+- [SECURITY.md](SECURITY.md): Vulnerability reporting policy and security controls summary
+- [docs/architecture.md](docs/architecture.md): Topology, crate layout, request lifecycles, and release matrix
+- [docs/security-model.md](docs/security-model.md): Threat model, `is_strict_local_request`, `PathGuard`, and shell/broad-root guards
+- [docs/protocols-oauth-mcp.md](docs/protocols-oauth-mcp.md): Streamable HTTP (`2025-11-25`..`2025-03-26`), RFC 9728/8414/7591, PKCE S256, non-rotating refresh tokens
+- [docs/tunneling.md](docs/tunneling.md): Tailscale Funnel userspace state machine, watchdog, Cloudflared HTTP/2 fallback
+- [docs/rag-repomap-skills.md](docs/rag-repomap-skills.md): 8-language Tree-sitter RepoMap, IDF PageRank, Okapi BM25 + dense RRF, SKILL.md, RTK spillover
+- [docs/adr/README.md](docs/adr/README.md): Architecture Decision Records (`ADR-0001` through `ADR-0011`)

@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/RizkySugiharto/laca-mcp/security/advisories/new
+    about: Please report security issues privately instead of opening a public issue.
+  - name: Beginner Setup & Troubleshooting Guide
+    url: https://github.com/RizkySugiharto/laca-mcp/blob/main/docs/troubleshooting.md
+    about: Quick fixes for Gemini Web case 1005/1178/1280, Tailscale Funnel, and OAuth PIN errors.
+  - name: Commercial Licensing Inquiry
+    url: https://github.com/RizkySugiharto/laca-mcp/blob/main/LICENSE
+    about: LACA is free for personal and community noncommercial use under PolyForm Noncommercial 1.0.0.

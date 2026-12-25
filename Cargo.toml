@@ -2,10 +2,13 @@
 name = "local-agentic-coding-assistant-mcp"
 version = "0.1.0"
 edition = "2024"
-description = "High-performance Rust MCP server turning Gemini Web into a local agentic coding assistant with built-in OAuth 2.1, Tailscale Funnel, Tree-sitter RepoMap, local Skills, and 12-tool harness."
-license = "MIT"
+description = "Single-binary Rust MCP server connecting Gemini Web and local stdio MCP clients to your computer with embedded OAuth 2.1, Tailscale Funnel, Tree-sitter RepoMap, local Skills, and a 13-tool hybrid batch harness."
+license = "PolyForm-Noncommercial-1.0.0"
+license-file = "LICENSE"
+repository = "https://github.com/RizkySugiharto/laca-mcp"
+homepage = "https://github.com/RizkySugiharto/laca-mcp"
 readme = "README.md"
-keywords = ["mcp", "gemini", "agent", "coding-assistant", "tailscale"]
+keywords = ["mcp", "gemini", "agentic-coding", "tailscale", "oauth2"]
 categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
