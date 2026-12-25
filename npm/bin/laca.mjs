@@ -5,8 +5,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import https from 'node:https';
+import { fileURLToPath } from 'node:url';
 
-const VERSION = process.env.LACA_VERSION || '0.1.0';
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PKG_VERSION = JSON.parse(
+  fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'),
+).version;
+const VERSION = process.env.LACA_VERSION || PKG_VERSION;
 const REPO = process.env.LACA_REPO || 'RizkySugiharto/laca-mcp';
 
 function platformTarget() {

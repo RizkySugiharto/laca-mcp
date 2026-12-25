@@ -12,7 +12,7 @@
   <text x="122" y="34" fill="#7b7a74" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11" letter-spacing="1.2">LOOPBACK CONTROL PLANE</text>
 
   <rect x="936" y="18" width="68" height="26" fill="#151515" stroke="#272727"/>
-  <text x="970" y="35" text-anchor="middle" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">V0.1.0</text>
+  <text x="970" y="35" text-anchor="middle" fill="#a3a29c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">V0.2.0</text>
 
   <rect x="1016" y="18" width="156" height="26" fill="#0d2114" stroke="#1f5c35"/>
   <circle cx="1032" cy="31" r="3.5" fill="#4ade80"/>

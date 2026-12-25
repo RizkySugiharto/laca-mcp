@@ -15,3 +15,4 @@ Scoped rules for the inline single-binary web control plane (`src/ui/mod.rs`). R
    - Keep `overflow-x: clip` on `body` (avoid `overflow-x: hidden` on `html, body`).
    - Destructive actions (`Revoke All`) must require explicit confirmation.
 6. **Accessibility & mobile**: Maintain WCAG AA contrast, `:focus-visible` orange outlines, ARIA roles (`tablist`, `tab`, `tabpanel`, `dialog`, `alert`, `status`), Escape/backdrop modal close, and `min-height: 44px` tap targets on mobile (`<= 768px`, zero overflow at `390px`).
+7. **Dynamic version display**: Never hardcode version strings in inline HTML, CSS, or JS. Always derive displayed versions from `env!("CARGO_PKG_VERSION")` or `/api/local/status`, and follow the **Version Bump Before Pushing to `main`** checklist in root [AGENTS.md](../../AGENTS.md).

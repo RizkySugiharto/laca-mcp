@@ -108,7 +108,7 @@ Expected response:
 {
   "status": "ok",
   "name": "laca-local-coding",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "protocol": "2025-11-25",
   "tunnel_state": "running",
   "skills": 269

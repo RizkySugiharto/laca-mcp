@@ -8,7 +8,7 @@ Read [CONTEXT.md](CONTEXT.md) for domain vocabulary and invariants, [DESIGN.md](
 ## Project Overview
 
 - **Binary & crate**: `local-agentic-coding-assistant-mcp` (Rust 2024 edition), binary `laca`, thin npm wrapper `npm/` (`laca-mcp`).
-- **Purpose**: Single-binary Rust MCP server bridging **Gemini Web** (`gemini.google.com`) over Streamable HTTP + embedded OAuth 2.1 + automated Tailscale Funnel (or Cloudflared HTTP/2 fallback), and local MCP clients over `stdio`.
+- **Purpose**: Single-binary Rust MCP server bridging **Gemini Web** (`gemini.google.com`), **ChatGPT Web** (`chatgpt.com`), and **Claude Web** (`claude.ai`) over Streamable HTTP + embedded OAuth 2.1 + automated Tailscale Funnel (or Cloudflared HTTP/2 fallback), and local MCP clients over `stdio`.
 - **License**: `PolyForm-Noncommercial-1.0.0` (personal, educational, research, and community use only; commercial use is prohibited without permission from Rizky Sugiharto). Do not change license headers or revert `Cargo.toml` / `npm/package.json` back to MIT.
 
 ---
@@ -51,6 +51,28 @@ Every change must preserve these invariants (canonical list in [CONTEXT.md](CONT
 | `src/rag/`, `src/skills.rs` | 8-language Tree-sitter RepoMap, PageRank, BM25/dense RRF, two-tier `SKILL.md` | [docs/rag-repomap-skills.md](docs/rag-repomap-skills.md) |
 | `src/tools/` | 13-tool hybrid batch harness definitions, annotations, handlers | [src/tools/AGENTS.md](src/tools/AGENTS.md) |
 | `src/ui/mod.rs` | Inline single-binary HTML/CSS/JS control plane & OAuth consent UI | [src/ui/AGENTS.md](src/ui/AGENTS.md) |
+
+---
+
+## Version Bump Before Pushing to `main`
+
+Every push to `main` (the primary branch) must include a coordinated version bump before committing and pushing:
+
+1. **Choose the SemVer bump** (`X.Y.Z`):
+   - `patch` (`Z`): bug fixes, docs-only updates, small tweaks, or refactors.
+   - `minor` (`Y`): new features, new supported web clients, new tools/flags, or backwards-compatible enhancements.
+   - `major` (`X`): breaking changes (always confirm with the user before bumping `major`).
+2. **Update every version source in lockstep**:
+   - `Cargo.toml` (`[package] version`) and regenerate `Cargo.lock` via `cargo check` / `cargo test`.
+   - `npm/package.json` (`"version"`). (`npm/bin/laca.mjs` reads this dynamically.)
+   - `npm/README.md` (`LACA_VERSION` default in the environment variables table).
+   - `CITATION.cff` (`version:`).
+   - `docs/getting-started.md` (example `/health` JSON `"version"` field).
+   - `assets/dashboard-preview.svg` (preview badge `VX.Y.Z`).
+3. **UI/UX and runtime surfaces auto-sync**:
+   - `src/ui/mod.rs` (dashboard top bar, consent footer, error footer), `src/mcp/mod.rs`, `src/mcp/http.rs`, `src/mcp/downstream.rs`, and `src/main.rs` (`laca status`) all read `env!("CARGO_PKG_VERSION")` / `/api/local/status`. Never hardcode version strings in UI HTML/JS or Rust source; rebuild so running binaries reflect the new version.
+4. **Release tags**:
+   - `.github/workflows/release.yml` publishes release binaries only on `v*` tags. Always ask the user before creating or pushing a `vX.Y.Z` tag.
 
 ---
 
