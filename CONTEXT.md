@@ -1,0 +1,78 @@
+# Domain Context & Ubiquitous Language (`laca`)
+
+Canonical domain model, vocabulary, invariants, and module seams for `laca` (`local-agentic-coding-assistant-mcp`). Contributors, reviewers, and AI agents should use these exact terms consistently across code, tests, docs, and ADRs.
+
+---
+
+## 1. Purpose
+
+`laca` is a single-binary **Rust** Model Context Protocol (MCP) server that turns **Gemini Web** (`gemini.google.com`) — and local MCP stdio clients — into a high-performance local agentic coding assistant. It bridges Google's cloud-hosted Gemini Web runtime to the user's local machine over an automatically provisioned public HTTPS tunnel, secured by an embedded OAuth 2.1 server, exposing a fixed **13-tool hybrid batch harness** across any local directory.
+
+---
+
+## 2. Actors
+
+| Actor | Definition | Trust Boundary |
+| :--- | :--- | :--- |
+| **Local Owner** | The human running `laca` on their machine. Holds the 6-digit **Approval PIN**, configures `config.toml`, interacts with the **Loopback Control Plane**, and approves OAuth consent & Tailscale login. | Full local OS privileges. |
+| **Remote MCP Client** | Cloud-hosted MCP host (primarily **Gemini Web**, `User-Agent: Google`) calling `/mcp` over public HTTPS through the **Tunnel**. | Untrusted until authenticated with an OAuth 2.1 Bearer token; subject to `PathGuard`, shell blocklist, and MCP safety annotations. |
+| **Local Stdio Client** | Local IDE or CLI (Antigravity CLI, OpenClaude, Claude Code, Codex) spawning `laca stdio` directly over stdin/stdout. | Local OS user; bypasses HTTP/OAuth, retains `PathGuard` and session tracking. |
+| **Downstream MCP Server** | External local or HTTP MCP server imported from `~/.gemini/config/mcp_config.json`, `~/.claude.json`, `~/.openclaude/settings.json`, or `config.toml` and reached via `ToolSearch`. | Isolated child process or HTTP peer managed by `DownstreamMcpHub` (disk schema cache, parallel pre-warm, cached-`npx` direct Node fast-path, multiplexed stdio w/ progress reset & stderr ring buffer, auto-reconnect, `Monitor` handoff). |
+| **Subagent Backend** | Local or remote OpenAI-compatible HTTP LLM endpoint (9Router, Ollama, Gemini/OpenAI API) or local CLI (`agy`, `openclaude`) executing `Agent` tasks. | Executes leaf harness tools under a child session (`subagent-<agent_id>`). |
+
+---
+
+## 3. Domain Glossary
+
+### Core Runtime & Session Terms
+- **MCP Session (`SessionState`)**: Stateful context keyed by `client:<oauth_client_id>` for authenticated HTTP clients (persisted to `<data_dir>/sessions_state.json` so `cwd` and `read_files` survive both Gemini Web stateless worker `Mcp-Session-Id` rotations and `laca` restarts), or an isolated in-memory `stdio-<uuid>` for local stdio clients. Owns the persistent **Session CWD**, **Read Registry** (`read_files`, capped at 500 recent files per client), and **Undo Stack** (capped at 50 snapshots).
+- **Session CWD**: The active working directory of an **MCP Session**. Defaults at startup via `AppConfig::default_session_cwd()` (launch directory, or `$HOME` when started from OS system directories). Persists across `Bash` calls whenever `cwd` is supplied or a foreground shell command changes directory (`cd` / `Set-Location`).
+- **Read Registry (`ReadRecord`)**: Session-scoped cache of `(mtime_secs, sha256, start_line, end_line, is_full_file)` per canonical path. Powers both **Unchanged-Read Dedup** (`FILE_UNCHANGED_STUB`) and **Read-Before-Edit Staleness Enforcement**.
+- **Undo Snapshot (`UndoSnapshot`)**: Pre-mutation byte snapshot pushed onto the session's undo stack before every `Write` or `Edit`, restorable via `ToolSearch(invoke_tool="builtin__file_undo")`.
+
+### Security & Control Plane Terms
+- **PathGuard**: Machine-wide filesystem and shell guardrail (`src/security.rs`). Permits reading and writing any directory on the host while blocking: (1) `laca`'s own `oauth_state.json` (and its temp siblings), (2) special OS devices (`/dev/zero`, `/dev/random`, `/proc/*`, raw `\\.\` Windows device prefixes), and (3) catastrophic shell patterns.
+- **Broad-Root Guard (`is_broad_unscoped_root`)**: Safety check preventing unscoped `RepoMap`, `Glob`, or `Grep` calls (when `path` is omitted) from crawling `$HOME`, drive roots (`C:\`, `/`), or OS directories that lack a `.git` marker.
+- **Loopback Control Plane**: Admin dashboard (`/`) and local management API (`/api/local/*`). Enforces `is_strict_local_request`: direct TCP peer must be loopback (`127.0.0.1`/`::1`), `Host` must be localhost, and all reverse-proxy/tunnel forwarding headers (`X-Forwarded-*`, `CF-*`, `Tailscale-User-Login`, `X-Real-IP`) must be absent.
+- **Approval PIN**: 6-digit random numeric code stored in `oauth_state.json`, displayed in the terminal and on the **Loopback Control Plane**, required on the `/oauth/authorize` consent form to approve new OAuth 2.1 clients.
+- **Confirmation Annotations (`trust_annotations`)**: MCP tool safety hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). When `trust_annotations = false` (default), mutating tools advertise `destructiveHint: true` / `openWorldHint: true` so Gemini Web shows confirmation cards; when `true`, hints are relaxed to reduce popups on personal machines.
+- **Non-Rotating Refresh Token**: Persistent OAuth 2.1 refresh token re-issued verbatim with an extended expiry on `grant_type=refresh_token`, required by Google Connected Apps persistent account linking.
+
+### Harness, Context & Retrieval Terms
+- **13-Tool Hybrid Batch Harness**: The static, flat top-level MCP tool catalog (`Batch`, `Agent`, `Bash`, `Edit`, `Glob`, `Grep`, `Monitor`, `Read`, `RepoMap`, `Skill`, `snip`, `ToolSearch`, `Write`). Combines native multi-item batching across the 12 core tools with the declarative `Batch` pipeline (`mode="auto"` parallel read-only lane + sequential mutating lane, `<=48s` cap) to stay far below Gemini Web's per-turn tool-call ceiling.
+- **Managed Task (`ManagedTask`)**: Background `Shell`, `Monitor`, `Agent`, or promoted downstream `Mcp` (`mcp-<id>`) execution tracked by `BackgroundTaskManager` with an incremental line buffer (capped at 20,000 lines), per-task **Read Cursor**, cancellation channel, `Notify` wakeups, and coalesced completion polling (`wait_for_exit = true` default in `Monitor`).
+- **Spillover (`SpillEntry` / `snip_id`)**: Content-addressed (8-hex SHA-256) full tool output saved under `<data_dir>/spillovers/<snip_id>.txt` when RTK-compressed output exceeds the inline character budget. Returned to the model as a 60/40 head-tail preview with `<persisted-output snip_id="...">`, inspectable via `snip`.
+- **RTK Compaction (`rtk_compress`)**: Deterministic output noise reducer that strips ANSI escape sequences, resolves `\r` progress overwrites, collapses consecutive duplicate lines, and bounds line length.
+- **Working-Memory Note (`MemoryNote`)**: Server-side key/value note stored under `<data_dir>/spillovers/_notes.json` and manipulated through `snip(action="note"|"notes"|"prune")` so long-horizon tasks preserve verified checkpoints across context compactions.
+- **RepoMap**: Token-budgeted Code-RAG outline generated by native Rust `tree-sitter` across 8 languages (with full AST start/end line spans) plus project config/manifest indexing (`package.json`, `*.toml`, `*.yaml`, `*.md`), adaptive query routing (`ExactSymbol` / `Config-Deploy` / `HybridNL`), IDF-weighted personalized PageRank (`alpha=0.85`, 100x focus boost, 10x neighbor boost), BM25 + optional dense RRF (`k=60`), and optional AST-boundary context-enrichment snippets (`include_snippets=true`).
+- **Skill Registry (`SkillRegistry`)**: Two-tier `SKILL.md` loader combining startup-cached **Global Skills** (`~/.agents/skills`, `~/.gemini/config/skills`, `~/.claude/skills`, `~/.openclaude/skills`, plus `skills.extra_dirs`) with on-the-fly **Project Skills** discovered by walking up from the active **Session CWD** to `.git` (stopping before `$HOME`), where project skills take precedence.
+- **Deferred Built-in**: Utility exposed through `ToolSearch` (`builtin__git_status`, `builtin__git_diff`, `builtin__file_undo`, `builtin__web_fetch`) rather than inflating the 12-tool top-level schema.
+- **Tunnel Supervisor**: Background lifecycle manager (`src/tunnel/`) provisioning public HTTPS ingress via **Tailscale Funnel** (system daemon reuse or rootless userspace `tailscaled` + login/Funnel-enable browser prompts + health watchdog) or **Cloudflared** (HTTP/2 Quick Tunnel or named tunnel).
+
+---
+
+## 4. Non-Negotiable System Invariants
+
+1. **Public HTTPS Boundary**: Every `/mcp` request requires a valid OAuth 2.1 Bearer token unless `server.require_oauth = false` (or `LACA_ALLOW_LOOPBACK_NOAUTH=1` on a strict loopback socket).
+2. **Loopback Isolation**: Tunneled traffic must never reach `/` or `/api/local/*` (`403 Forbidden` whenever any proxy forwarding header or non-loopback peer is present).
+3. **Self-Secret Protection**: `PathGuard` unconditionally denies reading or writing `<data_dir>/oauth_state.json` and its atomic temp files, even under unrestricted any-directory access.
+4. **Sub-60s Tool Responsiveness**: Gemini Web enforces a ~60s client tool timeout. `Batch` wall-clock cap is `<= 48s`, `Bash` foreground wait is clamped to `<= 48s` (default `45s`), `Monitor` coalesced wait to `<= 45s` (default `30s`), `Grep` per-query safety deadline to `15s`, `Agent` sync wait to `<= 45s` (default `44s`), and downstream `ToolSearch` HTTP foreground wait to `<= 48s` (default `45s`), auto-returning a `task_id` / `agent_id` / `mcp-*` handle before timeout while letting downstream MCP tools run up to `180s` (`300s` with `notifications/progress`).
+5. **Static 13-Tool Surface**: `tools/list` always returns the exact 13 flat, `additionalProperties: false` tool definitions (`capabilities.tools.listChanged = false`). Additional tools live behind `ToolSearch`.
+6. **Non-Rotating Refresh Tokens & HTTP 200 Well-Knowns**: All `/.well-known/*` OAuth endpoints must return HTTP `200`, `GET /mcp` returns `405 Method Not Allowed`, and `grant_type=refresh_token` returns the same `refresh_token` string.
+7. **Clean Stdout in Stdio Mode**: All `tracing` logs write exclusively to `stderr` so `laca stdio` never corrupts newline-delimited JSON-RPC frames on `stdout`.
+8. **No Recursive Subagent Spawning**: The native Rust `Agent` HTTP loop dispatches directly to leaf tools (and `Batch::execute_scoped` with zero static/runtime path to `Agent`) and cannot spawn nested `Agent` loops.
+
+---
+
+## 5. Module Seams
+
+| Seam | Primary Files | Responsibility |
+| :--- | :--- | :--- |
+| **CLI & Setup UX** | `src/main.rs`, `src/config.rs`, `src/autostart.rs` | Command parsing, 3-step arrow-key setup wizard, TOML config persistence, OS autostart. |
+| **Transport & Protocol** | `src/mcp/{mod,http,stdio,instructions}.rs` | Transport-agnostic JSON-RPC dispatcher, Streamable HTTP + OAuth HTTP routes, stdio loop, system instructions builder. |
+| **Identity & Auth** | `src/oauth.rs` | OAuth 2.1 + PKCE (`S256`) + RFC 7591 DCR + PIN consent + token lifecycle + persistence. |
+| **Ingress Tunneling** | `src/tunnel/{mod,tailscale,cloudflared}.rs` | Zero-admin Tailscale/Cloudflared binary bootstrap, auth/Funnel flows, public origin discovery, health watchdog. |
+| **Control Plane UI** | `src/ui/mod.rs` | Loopback-only HTML dashboard, OAuth consent page, local status/admin JSON API. |
+| **Security & State** | `src/security.rs`, `src/state.rs`, `src/compress.rs` | `PathGuard`, `is_strict_local_request`, `AppState`, `BackgroundTaskManager`, `SpilloverStore` + RTK compaction. |
+| **Retrieval & Knowledge** | `src/rag/{mod,repomap}.rs`, `src/skills.rs`, `src/mcp/downstream.rs` | Tree-sitter RepoMap, PageRank, Okapi BM25, RRF, optional dense embeddings, two-tier `SKILL.md` registry, downstream MCP client hub. |
+| **13-Tool Harness** | `src/tools/{mod,batch,read,write,edit,glob,grep,bash,monitor,repomap_tool,skill_tool,snip,tool_search,agent}.rs` | Schema definitions, safety annotations, native batching, and execution handlers for all 13 tools. |

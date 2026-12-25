@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+*.log
+.laca/
+.env
+.DS_Store
+Thumbs.db

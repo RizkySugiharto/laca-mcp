@@ -1,0 +1,1170 @@
+use axum::Router;
+use axum::routing::post;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use laca::config::AppConfig;
+use laca::mcp::http::build_router;
+use laca::state::AppState;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+async fn spawn_test_server(
+    cfg: AppConfig,
+    data_dir: &std::path::Path,
+    default_cwd: &std::path::Path,
+) -> (String, Arc<AppState>) {
+    let state =
+        AppState::build_with_cwd(data_dir.to_path_buf(), cfg, default_cwd.to_path_buf()).unwrap();
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    (format!("http://{}", addr), state)
+}
+
+async fn mcp_call(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    session_id: &str,
+    method: &str,
+    params: Value,
+) -> Value {
+    let resp = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth(token)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", session_id)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    resp.json::<Value>().await.unwrap()
+}
+
+#[tokio::test]
+async fn full_gemini_web_oauth_and_12_tool_e2e_flow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let proj_a = tmp.path().join("project_a");
+    let proj_b = tmp.path().join("project_b");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+
+    // Create a project-local skill in proj_a and a different project-local skill in proj_b
+    let skill_dir_a = proj_a.join(".agents/skills/rust-check");
+    std::fs::create_dir_all(&skill_dir_a).unwrap();
+    std::fs::write(
+        skill_dir_a.join("SKILL.md"),
+        "---\nname: rust-check\ndescription: Verify Rust crate health cleanly.\n---\n# Rust Check\nTarget: $ARGUMENTS\n",
+    )
+    .unwrap();
+
+    let skill_dir_b = proj_b.join(".agents/skills/proj-b-only");
+    std::fs::create_dir_all(&skill_dir_b).unwrap();
+    std::fs::write(
+        skill_dir_b.join("SKILL.md"),
+        "---\nname: proj-b-only\ndescription: Dynamic skill in project B.\n---\n# Project B Skill\nArgs: $ARGUMENTS\n",
+    )
+    .unwrap();
+
+    // Start a mock OpenAI-compatible HTTP LLM server to verify the native Rust `Agent` tool loop
+    let mock_turns = Arc::new(AtomicUsize::new(0));
+    let mock_turns_c = mock_turns.clone();
+    let mock_llm = Router::new().route(
+        "/v1/chat/completions",
+        post(move |_body: axum::Json<Value>| {
+            let step = mock_turns_c.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if step == 0 {
+                    axum::Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_read_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "Read",
+                                        "arguments": "{\"file_path\":\"src/lib.rs\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }))
+                } else {
+                    axum::Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Verified src/lib.rs contains greet_world()."
+                            }
+                        }]
+                    }))
+                }
+            }
+        }),
+    );
+    let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(llm_listener, mock_llm).await.unwrap();
+    });
+
+    let mut cfg = AppConfig::default();
+    cfg.skills.auto_discover_global = false;
+    cfg.skills.auto_discover_project = true;
+    cfg.downstream_mcp.auto_import_local_configs = false;
+    cfg.agent.default_backend = "http".into();
+    cfg.agent.api_base_url = Some(format!("http://{llm_addr}/v1"));
+    cfg.agent.default_model = "mock-coder".into();
+
+    let (base, state) = spawn_test_server(cfg, &data_dir, &proj_a).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Unauthenticated /mcp must return 401 with RFC 9728 WWW-Authenticate header
+    let unauth = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let www_auth = unauth
+        .headers()
+        .get("www-authenticate")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(www_auth.contains("oauth-protected-resource"));
+
+    // 2. OAuth discovery metadata endpoints return HTTP 200 JSON
+    let prm: Value = client
+        .get(format!("{base}/.well-known/oauth-protected-resource"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(prm["resource"].as_str().unwrap().ends_with("/mcp"));
+
+    let asm: Value = client
+        .get(format!("{base}/.well-known/oauth-authorization-server"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(asm["registration_endpoint"].as_str().unwrap().ends_with("/oauth/register"));
+    assert_eq!(asm["code_challenge_methods_supported"][0], "S256");
+
+    // 3. Dynamic Client Registration (RFC 7591) with Google Account Linking redirect URI
+    let redirect_uri = "https://oauth-redirect.googleusercontent.com/r/gemini-custom-mcp-test";
+    let dcr: Value = client
+        .post(format!("{base}/oauth/register"))
+        .json(&json!({
+            "client_name": "Gemini Web Test",
+            "redirect_uris": [redirect_uri]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let client_id = dcr["client_id"].as_str().unwrap().to_string();
+    let client_secret = dcr["client_secret"].as_str().unwrap().to_string();
+
+    // 4. Authorize with PKCE S256 + Setup PIN
+    let verifier = "test-pkce-code-verifier-1234567890-abcdefghijklmnopqrstuvwxyz";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let pin = state.oauth.setup_pin();
+
+    let auth_resp = client
+        .post(format!("{base}/oauth/authorize"))
+        .form(&[
+            ("action", "approve"),
+            ("pin", &pin),
+            ("client_id", &client_id),
+            ("redirect_uri", redirect_uri),
+            ("state", "xyz123"),
+            ("scope", "mcp"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_resp.status(), reqwest::StatusCode::SEE_OTHER);
+    let loc = auth_resp
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let parsed_loc = url::Url::parse(loc).unwrap();
+    let code = parsed_loc
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+
+    // 5. Exchange authorization code + PKCE verifier for access + refresh token
+    let tok: Value = client
+        .post(format!("{base}/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", redirect_uri),
+            ("client_id", &client_id),
+            ("client_secret", &client_secret),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = tok["access_token"].as_str().unwrap().to_string();
+    assert!(tok["refresh_token"].as_str().is_some());
+
+    // 6. GET /mcp returns 405 Method Not Allowed (Google Connected Apps spec)
+    let get_mcp = client.get(format!("{base}/mcp")).send().await.unwrap();
+    assert_eq!(get_mcp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+
+    // 7. Loopback admin UI blocks tunneled/forwarded traffic
+    let blocked_ui = client
+        .get(format!("{base}/api/local/status"))
+        .header("X-Forwarded-For", "8.8.8.8")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_ui.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let ok_ui = client
+        .get(format!("{base}/api/local/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_ui.status(), reqwest::StatusCode::OK);
+
+    // 8. MCP initialize + tools/list verification
+    let sid = "test-session-1";
+    let init = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "initialize",
+        json!({ "protocolVersion": "2025-11-25" }),
+    )
+    .await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+    assert!(
+        init["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("rust-check")
+    );
+
+    let list = mcp_call(&client, &base, &token, sid, "tools/list", json!({})).await;
+    let tools_arr = list["result"]["tools"].as_array().unwrap();
+    let names: HashSet<&str> = tools_arr
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    let expected: HashSet<&str> = [
+        "Agent",
+        "Bash",
+        "Batch",
+        "Edit",
+        "Glob",
+        "Grep",
+        "Monitor",
+        "Read",
+        "RepoMap",
+        "Skill",
+        "snip",
+        "ToolSearch",
+        "Write",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(names, expected);
+
+    // 9. Write -> Read (dedup stub) -> Edit -> Glob -> Grep -> RepoMap -> Skill -> Bash -> Monitor -> snip -> ToolSearch -> Agent
+    let w = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({
+            "name": "Write",
+            "arguments": {
+                "file_path": "src/lib.rs",
+                "content": "pub fn greet_world() -> &'static str {\n    \"hello\"\n}\n"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(w["result"]["isError"], false);
+
+    // Read second time without changes hits dedup stub
+    let r_stub = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({ "name": "Read", "arguments": { "file_path": "src/lib.rs" } }),
+    )
+    .await;
+    assert!(
+        r_stub["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("FILE_UNCHANGED_STUB")
+    );
+
+    // Edit
+    let ed = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({
+            "name": "Edit",
+            "arguments": {
+                "file_path": "src/lib.rs",
+                "old_string": "\"hello\"",
+                "new_string": "\"hello gemini\""
+            }
+        }),
+    )
+    .await;
+    assert!(
+        ed["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("+    \"hello gemini\"")
+    );
+
+    // Glob & Grep
+    let gl = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({ "name": "Glob", "arguments": { "pattern": "**/*.rs" } }),
+    )
+    .await;
+    assert!(
+        gl["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("src/lib.rs")
+    );
+
+    let gr = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({
+            "name": "Grep",
+            "arguments": { "pattern": "hello gemini", "output_mode": "content" }
+        }),
+    )
+    .await;
+    assert!(
+        gr["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("src/lib.rs:2:")
+    );
+
+    // RepoMap
+    let rm = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({ "name": "RepoMap", "arguments": { "query": "greet_world" } }),
+    )
+    .await;
+    assert!(
+        rm["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("greet_world")
+    );
+
+    // Skill
+    let sk = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({ "name": "Skill", "arguments": { "skill": "rust-check", "args": "--release" } }),
+    )
+    .await;
+    assert!(
+        sk["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Target: --release")
+    );
+
+    // Bash (cross-OS echo)
+    let sh = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({ "name": "Bash", "arguments": { "command": "echo laca_bash_ok" } }),
+    )
+    .await;
+    assert!(
+        sh["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("laca_bash_ok")
+    );
+
+    // Monitor list
+    let mon = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({ "name": "Monitor", "arguments": { "action": "list" } }),
+    )
+    .await;
+    assert_eq!(mon["result"]["isError"], false);
+
+    // snip note + notes
+    let sn = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({
+            "name": "snip",
+            "arguments": { "action": "note", "note_key": "goal", "note_value": "ship v1" }
+        }),
+    )
+    .await;
+    assert_eq!(sn["result"]["isError"], false);
+
+    // ToolSearch deferred built-in undo + search
+    let ts = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({ "name": "ToolSearch", "arguments": { "query": "undo" } }),
+    )
+    .await;
+    assert!(
+        ts["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("builtin__file_undo")
+    );
+
+    // 10. Any-directory access: write & read directly in a completely separate directory (`proj_b`)
+    let proj_b_file = proj_b.join("hello_b.txt").display().to_string();
+    let wb = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({
+            "name": "Write",
+            "arguments": {
+                "file_path": proj_b_file,
+                "content": "from project B\n"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(wb["result"]["isError"], false);
+
+    // 11. Protected internal OAuth state file must remain blocked even with any-directory access
+    let oauth_secret_path = data_dir.join("oauth_state.json").display().to_string();
+    let blocked_secret = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({ "name": "Read", "arguments": { "file_path": oauth_secret_path } }),
+    )
+    .await;
+    assert_eq!(blocked_secret["result"]["isError"], true);
+
+    // 12. Bash `cd` persists session CWD -> Skill dynamically discovers project B's local skill
+    let cd_cmd = if cfg!(windows) {
+        format!("Set-Location '{}'", proj_b.display())
+    } else {
+        format!("cd '{}'", proj_b.display())
+    };
+    let cd_res = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({ "name": "Bash", "arguments": { "command": cd_cmd } }),
+    )
+    .await;
+    assert_eq!(cd_res["result"]["isError"], false);
+
+    let sk_b = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({ "name": "Skill", "arguments": { "skill": "proj-b-only", "args": "ok-b" } }),
+    )
+    .await;
+    assert_eq!(sk_b["result"]["isError"], false);
+    assert!(
+        sk_b["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Args: ok-b")
+    );
+
+    // Agent multi-turn tool-calling loop against mock LLM (passing explicit cwd=proj_a + long-horizon brief fields)
+    let ag = mcp_call(
+        &client,
+        &base,
+        &token,
+        sid,
+        "tools/call",
+        json!({
+            "name": "Agent",
+            "arguments": {
+                "description": "Inspect lib.rs",
+                "prompt": "Read src/lib.rs and tell me what function it defines.",
+                "success_criteria": "Report the exact function name defined in src/lib.rs.",
+                "non_counting": ["Guessing without reading the file"],
+                "verification_checklist": ["Verify symbol matches src/lib.rs on disk"],
+                "cwd": proj_a.display().to_string(),
+                "subagent_type": "Explore"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ag["result"]["isError"], false);
+    assert!(
+        ag["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("greet_world()")
+    );
+
+    // 13. Rotating Mcp-Session-Id continuity (simulating Gemini Web stateless cloud workers):
+    // Read on worker-A, then Edit on worker-B (brand-new Mcp-Session-Id, same OAuth Bearer token) MUST succeed!
+    let target_cfg = proj_a.join("netlify.toml");
+    std::fs::write(
+        &target_cfg,
+        "[build]\n  command = \"pnpm run build\"\n  publish = \"dist/client\"\n",
+    )
+    .unwrap();
+
+    let read_worker_a = mcp_call(
+        &client,
+        &base,
+        &token,
+        "gemini-worker-A",
+        "tools/call",
+        json!({ "name": "Read", "arguments": { "file_path": target_cfg.display().to_string() } }),
+    )
+    .await;
+    assert_eq!(read_worker_a["result"]["isError"], false);
+
+    let edit_worker_b = mcp_call(
+        &client,
+        &base,
+        &token,
+        "gemini-worker-B-rotated",
+        "tools/call",
+        json!({
+            "name": "Edit",
+            "arguments": {
+                "file_path": target_cfg.display().to_string(),
+                "old_string": "command = \"pnpm run build\"",
+                "new_string": "command = \"pnpm run build:netlify\"",
+                "verify_command": "echo edit_verified_ok"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(edit_worker_b["result"]["isError"], false);
+    let edit_b_txt = edit_worker_b["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(edit_b_txt.contains("pnpm run build:netlify"));
+    assert!(edit_b_txt.contains("edit_verified_ok"));
+
+    // 14. Disk persistence across `laca` restart: new AppState on same data_dir retains CWD & read_files!
+    {
+        let mut restart_cfg = AppConfig::default();
+        restart_cfg.skills.auto_discover_global = false;
+        restart_cfg.downstream_mcp.auto_import_local_configs = false;
+        let (base2, _state2) = spawn_test_server(restart_cfg, &data_dir, &proj_a).await;
+
+        let edit_after_restart = mcp_call(
+            &client,
+            &base2,
+            &token,
+            "gemini-worker-C-post-restart",
+            "tools/call",
+            json!({
+                "name": "Edit",
+                "arguments": {
+                    "file_path": target_cfg.display().to_string(),
+                    "old_string": "publish = \"dist/client\"",
+                    "new_string": "publish = \"dist/public\""
+                }
+            }),
+        )
+        .await;
+        assert_eq!(edit_after_restart["result"]["isError"], false);
+        assert!(
+            edit_after_restart["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("dist/public")
+        );
+    }
+
+    // 15. Hybrid 13th `Batch` tool + native batch params (Read/Write/Edit/Grep/Glob/Bash/Skill) + RepoMap snippets
+    // Also plant noisy build artifacts to verify Grep skips dist/ and lockfiles automatically.
+    std::fs::create_dir_all(proj_a.join("dist")).unwrap();
+    std::fs::write(proj_a.join("dist/bundle.js"), "const sentinel_token = 'NOISE_IN_DIST';\n").unwrap();
+    std::fs::write(proj_a.join("pnpm-lock.yaml"), "sentinel_token: NOISE_IN_LOCK\n").unwrap();
+
+    let batch_res = mcp_call(
+        &client,
+        &base,
+        &token,
+        "gemini-worker-D",
+        "tools/call",
+        json!({
+            "name": "Batch",
+            "arguments": {
+                "cwd": proj_a.display().to_string(),
+                "mode": "auto",
+                "steps": [
+                    {
+                        "id": "write-two",
+                        "tool": "Write",
+                        "arguments": {
+                            "files": [
+                                { "file_path": "src/a.rs", "content": "pub fn alpha() -> i32 { 1 }\n" },
+                                { "file_path": "src/b.rs", "content": "pub fn beta() -> i32 { 2 }\n" }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "read-two",
+                        "tool": "Read",
+                        "arguments": {
+                            "files": [
+                                { "file_path": "src/a.rs", "force": true },
+                                { "file_path": "src/b.rs", "force": true }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "grep-batch",
+                        "tool": "Grep",
+                        "arguments": {
+                            "queries": [
+                                { "pattern": "alpha", "output_mode": "files_with_matches" },
+                                { "pattern": "NOISE_IN_", "output_mode": "files_with_matches" }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "glob-batch",
+                        "tool": "Glob",
+                        "arguments": {
+                            "patterns": ["src/*.rs", "*.toml"]
+                        }
+                    },
+                    {
+                        "id": "edit-multi",
+                        "tool": "Edit",
+                        "arguments": {
+                            "edits": [
+                                { "file_path": "src/a.rs", "old_string": "{ 1 }", "new_string": "{ 10 }" },
+                                { "file_path": "src/b.rs", "old_string": "{ 2 }", "new_string": "{ 20 }" }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "bash-parallel",
+                        "tool": "Bash",
+                        "arguments": {
+                            "parallel": true,
+                            "commands": [
+                                { "name": "c1", "command": "echo batch_cmd_1" },
+                                { "name": "c2", "command": "echo batch_cmd_2" }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "repomap-rag",
+                        "tool": "RepoMap",
+                        "arguments": {
+                            "query": "netlify publish",
+                            "include_snippets": true
+                        }
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(batch_res["result"]["isError"], false);
+    let btxt = batch_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        btxt.contains("completed=7/7, ok=7, errors=0"),
+        "unexpected batch output:\n{btxt}"
+    );
+    assert!(btxt.contains("src/a.rs"));
+    assert!(btxt.contains("No matches found for pattern 'NOISE_IN_'"));
+    assert!(btxt.contains("batch_cmd_1"));
+    assert!(btxt.contains("batch_cmd_2"));
+    assert!(btxt.contains("Context-Enriched Snippets"));
+
+    // Nested Batch must be rejected
+    let nested_batch = mcp_call(
+        &client,
+        &base,
+        &token,
+        "gemini-worker-D",
+        "tools/call",
+        json!({
+            "name": "Batch",
+            "arguments": {
+                "steps": [{ "tool": "Batch", "arguments": { "steps": [] } }]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(nested_batch["result"]["isError"], true);
+
+    // 16. Coalesced Monitor test: waits for process exit and drains all lines in 1 poll!
+    let mon_cmd = if cfg!(windows) {
+        "Write-Output 'line-one'; Start-Sleep -Milliseconds 150; Write-Output 'line-two'; Write-Output 'line-three'"
+    } else {
+        "echo line-one; sleep 0.15; echo line-two; echo line-three"
+    };
+    let mon_start = mcp_call(
+        &client,
+        &base,
+        &token,
+        "gemini-worker-E",
+        "tools/call",
+        json!({
+            "name": "Monitor",
+            "arguments": {
+                "action": "start",
+                "command": mon_cmd,
+                "description": "coalesced multi-line test"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(mon_start["result"]["isError"], false);
+    let mon_start_txt = mon_start["result"]["content"][0]["text"].as_str().unwrap();
+    let tid = mon_start_txt
+        .lines()
+        .find_map(|l| l.strip_prefix("- task_id: "))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let mon_poll = mcp_call(
+        &client,
+        &base,
+        &token,
+        "gemini-worker-E",
+        "tools/call",
+        json!({
+            "name": "Monitor",
+            "arguments": {
+                "action": "poll",
+                "task_id": tid,
+                "wait_ms": 10000
+            }
+        }),
+    )
+    .await;
+    assert_eq!(mon_poll["result"]["isError"], false);
+    let poll_txt = mon_poll["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(poll_txt.contains("status=Completed"));
+    assert!(poll_txt.contains("line-one"));
+    assert!(poll_txt.contains("line-two"));
+    assert!(poll_txt.contains("line-three"));
+}
+
+#[tokio::test]
+async fn downstream_mcp_resilience_progress_background_cache_and_reconnect() {
+    use laca::config::DownstreamServerSpec;
+
+    // Requires `node` on PATH (standard dev host prerequisite)
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let crash_marker = tmp.path().join("crashed_once.flag");
+    let mock_script = tmp.path().join("mock_downstream_mcp.mjs");
+    std::fs::write(
+        &mock_script,
+        format!(
+            r#"import readline from 'node:readline';
+import fs from 'node:fs';
+
+const marker = {marker_json};
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function send(obj) {{
+  process.stdout.write(JSON.stringify(obj) + '\n');
+}}
+
+rl.on('line', (line) => {{
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let req;
+  try {{ req = JSON.parse(trimmed); }} catch {{ return; }}
+  const {{ id, method, params }} = req;
+  if (method === 'initialize') {{
+    send({{ jsonrpc: '2.0', id, result: {{ protocolVersion: '2025-03-26', capabilities: {{ tools: {{}} }}, serverInfo: {{ name: 'mock-chrome', version: '1.0.0' }} }} }});
+  }} else if (method === 'tools/list') {{
+    send({{ jsonrpc: '2.0', id, result: {{ tools: [
+      {{ name: 'fast_echo', description: 'Fast echo tool', inputSchema: {{ type: 'object', properties: {{ msg: {{ type: 'string' }} }} }} }},
+      {{ name: 'progress_slow', description: 'Emits progress past inactivity timeout', inputSchema: {{ type: 'object', properties: {{}} }} }},
+      {{ name: 'very_slow', description: 'Exceeds sync_wait_ms and completes in background', inputSchema: {{ type: 'object', properties: {{}} }} }},
+      {{ name: 'crash_once', description: 'Exits on first call then succeeds after reconnect', inputSchema: {{ type: 'object', properties: {{}} }} }},
+      {{ name: 'stderr_timeout', description: 'Writes stderr diagnostic then hangs', inputSchema: {{ type: 'object', properties: {{}} }} }}
+    ] }} }});
+  }} else if (method === 'tools/call') {{
+    const name = params?.name;
+    const args = params?.arguments || {{}};
+    const token = params?._meta?.progressToken;
+    if (name === 'fast_echo') {{
+      setTimeout(() => {{
+        send({{ jsonrpc: '2.0', id, result: {{ content: [{{ type: 'text', text: 'echo:' + (args.msg || '') }}] }} }});
+      }}, 40);
+    }} else if (name === 'progress_slow') {{
+      let step = 0;
+      const iv = setInterval(() => {{
+        step++;
+        if (token) {{
+          send({{ jsonrpc: '2.0', method: 'notifications/progress', params: {{ progressToken: token, progress: step, total: 3, message: 'step-' + step }} }});
+        }}
+        if (step >= 3) {{
+          clearInterval(iv);
+          setTimeout(() => {{
+            send({{ jsonrpc: '2.0', id, result: {{ content: [{{ type: 'text', text: 'progress-completed!' }}] }} }});
+          }}, 150);
+        }}
+      }}, 500);
+    }} else if (name === 'very_slow') {{
+      let step = 0;
+      const iv = setInterval(() => {{
+        step++;
+        if (token) {{
+          send({{ jsonrpc: '2.0', method: 'notifications/progress', params: {{ progressToken: token, progress: step, total: 4, message: 'bg-step-' + step }} }});
+        }}
+        if (step >= 4) {{
+          clearInterval(iv);
+          setTimeout(() => {{
+            send({{ jsonrpc: '2.0', id, result: {{ content: [{{ type: 'text', text: 'very-slow-done!' }}] }} }});
+          }}, 250);
+        }}
+      }}, 800);
+    }} else if (name === 'crash_once') {{
+      if (!fs.existsSync(marker)) {{
+        fs.writeFileSync(marker, '1');
+        process.stderr.write('MOCK_CRASH_DIAG: first run died intentionally\n');
+        process.exit(1);
+      }}
+      send({{ jsonrpc: '2.0', id, result: {{ content: [{{ type: 'text', text: 'recovered-after-crash' }}] }} }});
+    }} else if (name === 'stderr_timeout') {{
+      process.stderr.write('CHROME_APPROVAL_NEEDED: click Allow in Chrome\n');
+      // Intentionally never reply to trigger timeout + stderr capture
+    }}
+  }}
+}});
+"#,
+            marker_json = serde_json::to_string(&crash_marker.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.server.require_oauth = false;
+    cfg.skills.auto_discover_global = false;
+    cfg.downstream_mcp.auto_import_local_configs = false;
+    cfg.downstream_mcp.init_timeout_ms = 15_000;
+    cfg.downstream_mcp.list_timeout_ms = 10_000;
+    cfg.downstream_mcp.call_timeout_ms = 1_200;
+    cfg.downstream_mcp.max_total_timeout_ms = 12_000;
+    cfg.downstream_mcp.sync_wait_ms = 2_800;
+    cfg.downstream_mcp.prewarm_on_startup = false;
+    cfg.downstream_mcp.servers.insert(
+        "mock-chrome".to_string(),
+        DownstreamServerSpec {
+            command: Some("node".to_string()),
+            args: vec![mock_script.display().to_string()],
+            ..Default::default()
+        },
+    );
+
+    let (base, state) = spawn_test_server(cfg.clone(), &data_dir, &work_dir).await;
+    let client = reqwest::Client::new();
+
+    // 1. Discovery caches schemas to disk
+    let search_res = mcp_call(
+        &client,
+        &base,
+        "",
+        "http-client-1",
+        "tools/call",
+        json!({ "name": "ToolSearch", "arguments": { "query": "mock-chrome" } }),
+    )
+    .await;
+    assert_eq!(search_res["result"]["isError"], false);
+    let search_txt = search_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(search_txt.contains("mcp__mock-chrome__fast_echo"));
+    assert!(data_dir.join("downstream_tools_cache.json").is_file());
+
+    // 2. Concurrent multiplexed calls via ToolSearch `calls[]`
+    let batch_calls = mcp_call(
+        &client,
+        &base,
+        "",
+        "http-client-1",
+        "tools/call",
+        json!({
+            "name": "ToolSearch",
+            "arguments": {
+                "calls": [
+                    { "id": "a", "tool": "mcp__mock-chrome__fast_echo", "arguments": { "msg": "one" } },
+                    { "id": "b", "tool": "mcp__mock-chrome__fast_echo", "arguments": { "msg": "two" } }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(batch_calls["result"]["isError"], false);
+    let batch_txt = batch_calls["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(batch_txt.contains("ok=2, errors=0"));
+    assert!(batch_txt.contains("echo:one"));
+    assert!(batch_txt.contains("echo:two"));
+
+    // 3. Progress-resetting beats 1200ms inactivity deadline (takes ~1650ms, < 2800ms sync_wait_ms)
+    let prog_res = mcp_call(
+        &client,
+        &base,
+        "",
+        "http-client-1",
+        "tools/call",
+        json!({
+            "name": "ToolSearch",
+            "arguments": { "invoke_tool": "mcp__mock-chrome__progress_slow", "invoke_args": {} }
+        }),
+    )
+    .await;
+    assert_eq!(prog_res["result"]["isError"], false);
+    assert!(
+        prog_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("progress-completed!")
+    );
+
+    // 4. Slow call exceeding sync_wait_ms (2800ms) auto-promotes to Monitor (`mcp-<id>`) instead of failing!
+    let bg_promo = mcp_call(
+        &client,
+        &base,
+        "",
+        "http-client-1",
+        "tools/call",
+        json!({
+            "name": "ToolSearch",
+            "arguments": { "invoke_tool": "mcp__mock-chrome__very_slow", "invoke_args": {} }
+        }),
+    )
+    .await;
+    assert_eq!(bg_promo["result"]["isError"], false);
+    let promo_txt = bg_promo["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        promo_txt.contains("auto-promoted to background"),
+        "expected background handoff:\n{promo_txt}"
+    );
+    let mcp_tid = promo_txt
+        .lines()
+        .find_map(|l| l.strip_prefix("- task_id: "))
+        .expect("missing task_id in background handoff")
+        .trim()
+        .to_string();
+    assert!(mcp_tid.starts_with("mcp-"));
+
+    let mon_done = mcp_call(
+        &client,
+        &base,
+        "",
+        "http-client-1",
+        "tools/call",
+        json!({
+            "name": "Monitor",
+            "arguments": { "action": "poll", "task_id": mcp_tid, "wait_ms": 8000 }
+        }),
+    )
+    .await;
+    assert_eq!(mon_done["result"]["isError"], false);
+    let mon_txt = mon_done["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(mon_txt.contains("status=Completed"));
+    assert!(mon_txt.contains("very-slow-done!"));
+
+    // 5. Crash & automatic one-shot reconnect recovery
+    let rec_res = mcp_call(
+        &client,
+        &base,
+        "",
+        "http-client-1",
+        "tools/call",
+        json!({
+            "name": "ToolSearch",
+            "arguments": { "invoke_tool": "mcp__mock-chrome__crash_once", "invoke_args": {} }
+        }),
+    )
+    .await;
+    assert_eq!(rec_res["result"]["isError"], false);
+    assert!(
+        rec_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("recovered-after-crash")
+    );
+
+    // 6. Timeout attaches captured stderr ring buffer diagnostics
+    let err_res = mcp_call(
+        &client,
+        &base,
+        "",
+        "http-client-1",
+        "tools/call",
+        json!({
+            "name": "ToolSearch",
+            "arguments": {
+                "invoke_tool": "mcp__mock-chrome__stderr_timeout",
+                "invoke_args": {},
+                "timeout_ms": 1000
+            }
+        }),
+    )
+    .await;
+    assert_eq!(err_res["result"]["isError"], true);
+    let err_txt = err_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        err_txt.contains("CHROME_APPROVAL_NEEDED: click Allow in Chrome"),
+        "expected stderr diagnostic in timeout error:\n{err_txt}"
+    );
+
+    // 7. Loopback refresh API works on localhost and is blocked over forwarded headers
+    let fwd_refresh = client
+        .post(format!("{base}/api/local/downstream/refresh"))
+        .header("X-Forwarded-For", "203.0.113.5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fwd_refresh.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let local_refresh = client
+        .post(format!("{base}/api/local/downstream/refresh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local_refresh.status(), reqwest::StatusCode::OK);
+    let ref_json = local_refresh.json::<Value>().await.unwrap();
+    assert_eq!(ref_json["ok"], true);
+    assert_eq!(ref_json["results"][0]["tools"], 5);
+
+    // 8. Post-restart 0ms disk schema cache verification (fresh AppState serves tools without connecting)
+    drop(state);
+    let (base2, state2) = spawn_test_server(cfg, &data_dir, &work_dir).await;
+    let cached_search = mcp_call(
+        &client,
+        &base2,
+        "",
+        "http-client-2",
+        "tools/call",
+        json!({ "name": "ToolSearch", "arguments": { "query": "mock-chrome" } }),
+    )
+    .await;
+    assert_eq!(cached_search["result"]["isError"], false);
+    assert!(
+        cached_search["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("mcp__mock-chrome__fast_echo")
+    );
+    let statuses = state2.downstream.server_statuses();
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].cached_tools, 5);
+    assert!(!statuses[0].connected, "disk cache should serve ToolSearch without spawning server");
+}

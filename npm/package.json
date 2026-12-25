@@ -1,0 +1,17 @@
+{
+  "name": "laca-mcp",
+  "version": "0.1.0",
+  "description": "Zero-Rust-install thin launcher for LACA (Local Agentic Coding Assistant MCP in Rust)",
+  "type": "module",
+  "bin": {
+    "laca": "./bin/laca.mjs",
+    "laca-mcp": "./bin/laca.mjs"
+  },
+  "files": [
+    "bin/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

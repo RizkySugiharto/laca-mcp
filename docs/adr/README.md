@@ -1,0 +1,17 @@
+# Architecture Decision Records (`docs/adr/`)
+
+Numbered log of load-bearing architectural decisions made while designing and building `laca`. Future contributors and AI agents should read relevant ADRs before proposing refactors that cross these seams.
+
+| ID | Title | Status | Primary Seams |
+| :--- | :--- | :--- | :--- |
+| [ADR-0001](ADR-0001-single-static-rust-binary.md) | Single Static Rust Binary (`laca`) with Zero-Rust-Install Distribution | Accepted | `Cargo.toml`, `install/`, `npm/`, `.github/workflows/release.yml` |
+| [ADR-0002](ADR-0002-streamable-http-and-embedded-oauth21.md) | Streamable HTTP (`/mcp`) and Embedded OAuth 2.1 + PKCE + DCR | Accepted | `src/mcp/http.rs`, `src/oauth.rs`, `src/mcp/mod.rs` |
+| [ADR-0003](ADR-0003-automated-tailscale-funnel-and-loopback-control-plane.md) | Automated Tailscale Funnel, Cloudflared Fallback, and Loopback-Only Control Plane | Accepted | `src/tunnel/`, `src/security.rs`, `src/ui/mod.rs` |
+| [ADR-0004](ADR-0004-minimal-12-tool-surface-and-toolsearch-aggregator.md) | Fixed 12-Tool Harness Surface and `ToolSearch` Downstream MCP Aggregator | Accepted | `src/tools/mod.rs`, `src/tools/tool_search.rs`, `src/mcp/downstream.rs` |
+| [ADR-0005](ADR-0005-bounded-sync-execution-monitor-and-snip-compaction.md) | Sub-60s Bounded Sync Windows, `Monitor` Cursor Polling, and `snip` RTK Compaction | Accepted | `src/state.rs`, `src/compress.rs`, `src/tools/{bash,monitor,snip}.rs` |
+| [ADR-0006](ADR-0006-native-treesitter-repomap-and-hybrid-rag.md) | Native Rust Tree-sitter `RepoMap`, IDF PageRank, and BM25/Dense RRF Hybrid RAG | Accepted | `src/rag/{mod,repomap}.rs`, `src/tools/repomap_tool.rs` |
+| [ADR-0007](ADR-0007-local-first-subagent-loop-and-worktree-isolation.md) | Local-First Rust `Agent` Subagent Loop and Git Worktree Isolation | Accepted | `src/tools/agent.rs` |
+| [ADR-0008](ADR-0008-any-directory-access-pathguard-and-dynamic-skills.md) | Unrestricted Any-Directory Access, `PathGuard` Invariants, Dynamic Per-CWD Skills, and Broad-Root Guard | Accepted | `src/config.rs`, `src/security.rs`, `src/skills.rs`, `src/tools/` |
+| [ADR-0009](ADR-0009-arrow-key-three-step-setup-and-confirmation-annotations.md) | Interactive Arrow-Key 3-Step Setup Wizard and Opt-In Gemini Confirmation Relaxation | Accepted | `src/main.rs`, `src/tools/mod.rs`, `src/ui/mod.rs` |
+| [ADR-0010](ADR-0010-hybrid-13-tool-batching-persistent-client-sessions-and-code-rag.md) | Hybrid 13-Tool Batch Harness, Persistent OAuth Client Sessions, and Code-RAG Upgrade | Accepted | `src/tools/batch.rs`, `src/state.rs`, `src/mcp/http.rs`, `src/rag/repomap.rs`, `src/tools/` |
+| [ADR-0011](ADR-0011-downstream-mcp-resilience-prewarm-npx-fastpath-and-async-handoff.md) | Downstream MCP Resilience: Layered Deadlines, Cached-`npx` Fast-Path, Disk Schema Cache, Pre-Warm & Async Handoff | Accepted | `src/mcp/downstream.rs`, `src/tools/tool_search.rs`, `src/config.rs`, `src/state.rs`, `src/ui/mod.rs` |

@@ -1,0 +1,347 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub server: ServerConfig,
+    pub security: SecurityConfig,
+    pub tunnel: TunnelConfig,
+    pub skills: SkillsConfig,
+    pub agent: AgentConfig,
+    pub rag: RagConfig,
+    pub shell: ShellConfig,
+    pub downstream_mcp: DownstreamMcpConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    /// Public HTTPS origin when tunneled (e.g. "https://my-pc.tailnet.ts.net")
+    pub public_base_url: Option<String>,
+    /// Display name reported in MCP ServerInfo
+    pub server_name: String,
+    /// Require OAuth 2.1 Bearer token on /mcp (strongly recommended when tunneled)
+    pub require_oauth: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    /// When false (default), mutating tools advertise destructiveHint=true / openWorldHint=true
+    /// so Gemini Web displays confirmation cards. Set true only on trusted personal machines.
+    pub trust_annotations: bool,
+    /// Block dangerous shell patterns (e.g. rm -rf /, Format-Volume) even when confirmed
+    pub block_destructive_shell: bool,
+    /// Require prior Read before Edit or overwriting an existing file with Write
+    pub require_read_before_edit: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TunnelConfig {
+    /// Primary provider: "tailscale", "cloudflared", or "none"
+    pub provider: String,
+    /// Tailscale machine hostname suffix when using userspace tailscaled
+    pub tailscale_hostname: String,
+    /// Prefer existing system Tailscale daemon if running & online
+    pub reuse_system_tailscale: bool,
+    /// Optional Cloudflare named tunnel token (if omitted, uses Quick Tunnel)
+    pub cloudflared_token: Option<String>,
+    /// Enable background watchdog to re-establish tunnel after sleep/network changes
+    pub watchdog_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillsConfig {
+    /// Auto-discover local skills across ~/.agents/skills, ~/.gemini/config/skills, ~/.claude/skills, ~/.openclaude/skills
+    pub auto_discover_global: bool,
+    /// Dynamically auto-discover project-local skills (.agents/skills, .agent/skills, .claude/skills, .openclaude/skills) from the active session CWD
+    #[serde(alias = "auto_discover_workspace")]
+    pub auto_discover_project: bool,
+    /// Additional user-configured skill directories
+    pub extra_dirs: Vec<PathBuf>,
+    /// Character budget for skill listing summary inside MCP instructions
+    pub instruction_char_budget: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    /// "auto" (prefers 9router -> api_base_url -> ollama -> agy/openclaude CLI), "http", "9router", "agy", "openclaude"
+    pub default_backend: String,
+    /// Base URL for OpenAI-compatible HTTP API (auto-probes http://127.0.0.1:20128/v1 for 9Router when unset)
+    pub api_base_url: Option<String>,
+    /// API key or env var name (e.g. "$OPENAI_API_KEY" or literal key)
+    pub api_key: Option<String>,
+    /// Default model ID for general subagents
+    pub default_model: String,
+    /// Fast/cheap model ID for read-only Explore subagents (optional)
+    pub fast_model: Option<String>,
+    /// Default max turns per subagent loop
+    pub max_turns: usize,
+    /// Foreground sync budget before returning async agent_id handle (beats Gemini Web 60s timeout)
+    pub sync_wait_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RagConfig {
+    /// Optional OpenAI-compatible embeddings base URL (e.g. 9Router http://127.0.0.1:20128/v1 or Ollama http://127.0.0.1:11434/v1)
+    pub embeddings_base_url: Option<String>,
+    pub embeddings_api_key: Option<String>,
+    pub embeddings_model: Option<String>,
+    /// Max files indexed for RepoMap & BM25
+    pub max_files: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShellConfig {
+    /// "auto", "powershell", "bash", "cmd"
+    pub default_shell: String,
+    /// Foreground command wait before auto-backgrounding (must stay below Gemini Web's 60s limit)
+    pub foreground_timeout_ms: u64,
+    /// Max inline characters returned before RTK compaction & spillover
+    pub max_inline_chars: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DownstreamMcpConfig {
+    /// Auto-import MCP servers from ~/.gemini/config/mcp_config.json and ~/.claude.json
+    pub auto_import_local_configs: bool,
+    /// Timeout for process spawn + MCP initialize handshake (default 60s)
+    pub init_timeout_ms: u64,
+    /// Timeout for downstream tools/list metadata discovery (default 30s)
+    pub list_timeout_ms: u64,
+    /// Inactivity/call deadline for downstream tools/call (default 180s; resets on notifications/progress)
+    pub call_timeout_ms: u64,
+    /// Hard upper bound for a single downstream tools/call even with progress notifications (default 300s)
+    pub max_total_timeout_ms: u64,
+    /// Foreground wait budget for HTTP/Gemini Web before auto-promoting slow calls to Monitor (default 45s)
+    pub sync_wait_ms: u64,
+    /// Non-blocking parallel background pre-warm of configured downstream MCP servers at `laca start`
+    pub prewarm_on_startup: bool,
+    /// Resolve `npx [-y] <pkg>[@latest]` to the newest cached local node binary when present (~10-44x faster)
+    pub resolve_npx_cache: bool,
+    /// Explicitly configured downstream MCP servers
+    pub servers: HashMap<String, DownstreamServerSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DownstreamServerSpec {
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub init_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub call_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub prewarm: Option<bool>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            security: SecurityConfig::default(),
+            tunnel: TunnelConfig::default(),
+            skills: SkillsConfig::default(),
+            agent: AgentConfig::default(),
+            rag: RagConfig::default(),
+            shell: ShellConfig::default(),
+            downstream_mcp: DownstreamMcpConfig::default(),
+        }
+    }
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 3789,
+            public_base_url: None,
+            server_name: "laca-local-coding".to_string(),
+            require_oauth: true,
+        }
+    }
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            trust_annotations: false,
+            block_destructive_shell: true,
+            require_read_before_edit: true,
+        }
+    }
+}
+
+impl Default for TunnelConfig {
+    fn default() -> Self {
+        Self {
+            provider: "tailscale".to_string(),
+            tailscale_hostname: "laca-mcp".to_string(),
+            reuse_system_tailscale: true,
+            cloudflared_token: None,
+            watchdog_enabled: true,
+        }
+    }
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            auto_discover_global: true,
+            auto_discover_project: true,
+            extra_dirs: Vec::new(),
+            instruction_char_budget: 3500,
+        }
+    }
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            default_backend: "auto".to_string(),
+            api_base_url: None,
+            api_key: None,
+            default_model: "auto".to_string(),
+            fast_model: None,
+            max_turns: 16,
+            sync_wait_ms: 44_000,
+        }
+    }
+}
+
+impl Default for RagConfig {
+    fn default() -> Self {
+        Self {
+            embeddings_base_url: None,
+            embeddings_api_key: None,
+            embeddings_model: None,
+            max_files: 4000,
+        }
+    }
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        Self {
+            default_shell: "auto".to_string(),
+            foreground_timeout_ms: 45_000,
+            max_inline_chars: 18_000,
+        }
+    }
+}
+
+impl Default for DownstreamMcpConfig {
+    fn default() -> Self {
+        Self {
+            auto_import_local_configs: true,
+            init_timeout_ms: 60_000,
+            list_timeout_ms: 30_000,
+            call_timeout_ms: 180_000,
+            max_total_timeout_ms: 300_000,
+            sync_wait_ms: 45_000,
+            prewarm_on_startup: true,
+            resolve_npx_cache: true,
+            servers: HashMap::new(),
+        }
+    }
+}
+
+/// Platform-appropriate data directory for laca state, OAuth keys, caches, and downloaded tunnel binaries.
+pub fn default_data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("LACA_DATA_DIR")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    if cfg!(windows) {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("laca")
+    } else {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".laca")
+    }
+}
+
+pub fn config_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("config.toml")
+}
+
+impl AppConfig {
+    pub fn load_or_default(data_dir: &Path) -> Result<Self> {
+        let path = config_path(data_dir);
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed reading config at {}", path.display()))?;
+        let cfg: Self = toml::from_str(&raw)
+            .with_context(|| format!("failed parsing TOML config at {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(data_dir)?;
+        let path = config_path(data_dir);
+        let serialized = toml::to_string_pretty(self)?;
+        let tmp = data_dir.join(format!("config.toml.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, serialized)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    /// Default starting directory for new MCP sessions when no explicit directory is provided.
+    /// Uses the current launch directory unless it sits inside an OS system directory, in which
+    /// case it falls back to the user's home directory.
+    pub fn default_session_cwd() -> PathBuf {
+        let cwd = std::env::current_dir()
+            .ok()
+            .map(|p| dunce::canonicalize(&p).unwrap_or(p));
+        if let Some(ref p) = cwd {
+            let low = p.to_string_lossy().to_lowercase();
+            let is_system_dir = low.starts_with(r"c:\windows\system32")
+                || low.starts_with(r"c:\windows\syswow64")
+                || low == "/";
+            if !is_system_dir {
+                return p.clone();
+            }
+        }
+        dirs::home_dir()
+            .map(|h| dunce::canonicalize(&h).unwrap_or(h))
+            .or(cwd)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// Resolve `$ENV_VAR` indirection or literal secret value.
+    pub fn resolve_secret(value: Option<&str>) -> Option<String> {
+        let raw = value?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Some(var) = raw.strip_prefix('$') {
+            std::env::var(var).ok().filter(|v| !v.is_empty())
+        } else {
+            Some(raw.to_string())
+        }
+    }
+}
