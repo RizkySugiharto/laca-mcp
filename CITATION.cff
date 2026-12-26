@@ -5,7 +5,7 @@ abstract: "A single-binary Rust Model Context Protocol (MCP) server that connect
 authors:
   - name: "Rizky Sugiharto"
     alias: "RizkySugiharto"
-version: 0.3.0
+version: 0.4.0
 license: "PolyForm-Noncommercial-1.0.0"
 repository-code: "https://github.com/RizkySugiharto/laca-mcp"
 url: "https://github.com/RizkySugiharto/laca-mcp"

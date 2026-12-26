@@ -1,6 +1,6 @@
 [package]
 name = "local-agentic-coding-assistant-mcp"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Single-binary Rust MCP server connecting Gemini Web and local stdio MCP clients to your computer with embedded OAuth 2.1, Tailscale Funnel, Tree-sitter RepoMap, local Skills, and a 13-tool hybrid batch harness."
 license = "PolyForm-Noncommercial-1.0.0"

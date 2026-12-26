@@ -1,6 +1,6 @@
 # `laca-mcp` — Zero-Rust-Install Launcher for LACA
 
-Thin Node.js launcher for **[LACA (Local Agentic Coding Assistant MCP)](https://github.com/RizkySugiharto/laca-mcp)** — a single-binary Rust MCP server that connects **Gemini Web** (`gemini.google.com`), **ChatGPT Web** (`chatgpt.com`), **Claude Web** (`claude.ai`), and local stdio MCP clients directly to your computer with embedded OAuth 2.1 + 6-digit PIN security, automated Tailscale Funnel or Cloudflare Tunnel, Tree-sitter RepoMap, local `SKILL.md` workflows, and a 13-tool hybrid batch harness.
+Thin Node.js launcher for **[LACA (Local Agentic Coding Assistant MCP)](https://github.com/RizkySugiharto/laca-mcp)** — a single-binary Rust MCP server that connects **Gemini Web** (`gemini.google.com`), **ChatGPT Web** (`chatgpt.com`), **Claude Web** (`claude.ai`), **Grok Web** (`grok.com`), and local stdio MCP clients directly to your computer with embedded OAuth 2.1 + 6-digit PIN security, automated Tailscale Funnel or Cloudflare Tunnel, Tree-sitter RepoMap, local `SKILL.md` workflows, and a 13-tool hybrid batch harness.
 
 ## Quick Start
 
@@ -27,6 +27,12 @@ npx laca-mcp stdio
 
 # Check status and loaded skills count
 npx laca-mcp status
+
+# Check for or install the latest stable release
+npx laca-mcp update --check
+
+# Preview or run clean uninstall (add --purge to remove user data and caches)
+npx laca-mcp uninstall --dry-run
 ```
 
 ## Full Guide & Troubleshooting
@@ -37,7 +43,7 @@ Read the complete beginner setup guide (starting from installing Tailscale and e
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `LACA_VERSION` | `0.3.0` | Release version to download (without leading `v`) |
+| `LACA_VERSION` | `0.4.0` | Release version to download (without leading `v`) |
 | `LACA_REPO` | `RizkySugiharto/laca-mcp` | GitHub `owner/repo` hosting release binaries |
 | `LACA_SKIP_CHECKSUM` | unset | Set to `1` only for custom mirrors without `SHA256SUMS.txt` |
 

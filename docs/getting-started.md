@@ -7,7 +7,7 @@ Install `laca` as a single standalone binary (no Rust toolchain required), compl
 ## Prerequisites
 
 - **OS**: Windows (x64 / ARM64), macOS (Apple Silicon / Intel), or Linux (x64 / ARM64).
-- **For Gemini Web, ChatGPT Web, or Claude Web**: A free [Tailscale](https://tailscale.com) account (recommended for a stable `https://<node>.ts.net/mcp` URL) **or** no account at all using Cloudflare Quick Tunnel.
+- **For Gemini Web, ChatGPT Web, Claude Web, or Grok Web**: A free [Tailscale](https://tailscale.com) account (recommended for a stable `https://<node>.ts.net/mcp` URL) **or** no account at all using Cloudflare Quick Tunnel.
 - **Optional for `Agent` subagents**: Local `9router` (`localhost:20128`), Ollama (`localhost:11434`), `GEMINI_API_KEY` / `OPENAI_API_KEY`, or `agy` / `openclaude` on `PATH`.
 
 ---
@@ -86,7 +86,7 @@ When `Tailscale Funnel` is selected during interactive `laca setup`, `laca` prep
    - **macOS**: `brew install --cask tailscale`, falling back to `brew install tailscale`.
    - **Linux**: official `tailscale.com/install.sh`. Run `sudo laca setup` or `sudo laca start` if you want non-interactive system installation without password prompts.
 3. If the package manager is missing, fails, or UAC/`sudo` is unavailable, `laca` automatically falls back to rootless userspace binaries in `<data_dir>/bin/tailscale` (`msiexec /a` unpack on Windows, official tarball on Linux).
-4. Once started, open the local loopback dashboard at `http://127.0.0.1:3789/` (CLI output intentionally redacts tunnel URLs, login URLs, and Approval PINs). Sign in to Tailscale in your browser if prompted.
+4. Once started, open the local loopback dashboard URL printed in your terminal (`http://127.0.0.1:3789/`). If Tailscale sign-in is required, `laca` prints the exact `https://login.tailscale.com/a/...` link, shows it in the dashboard, and opens it in your browser (only your Public MCP URL, Approval PIN, and OAuth secret stay hidden in terminal output).
 5. If Funnel is not yet enabled on your tailnet, `laca` opens the Tailscale admin URL in your browser for a one-click enable.
 6. Once online, reveal or copy your `https://<your-node>.ts.net/mcp` URL and 6-digit Approval PIN from `http://127.0.0.1:3789/` (masked behind eye-toggle buttons by default), then paste the URL into **https://gemini.google.com/devmode** and approve with your PIN.
 
@@ -112,7 +112,7 @@ Expected response:
 {
   "status": "ok",
   "name": "laca-local-coding",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "protocol": "2025-11-25",
   "tunnel_state": "running",
   "skills": 269
@@ -135,5 +135,8 @@ laca autostart status
 - Connect Gemini Web in 1 minute: [Gemini Web Setup Guide](gemini-web-setup.md)
 - Connect ChatGPT Web in 1 minute: [ChatGPT Web Setup Guide](chatgpt-web-setup.md)
 - Connect Claude Web in 1 minute: [Claude Web Setup Guide](claude-web-setup.md)
+- Connect Grok Web in 1 minute: [Grok Web Setup Guide](grok-web-setup.md)
+- Keep `laca` up to date: `laca update` (`--check`, `--version`, `--yes`, `--source`)
+- Uninstall cleanly anytime: `laca uninstall` (`--dry-run`, `--yes`, `--purge`)
 - Connect Antigravity CLI / OpenClaude / Claude Code via stdio: [Configuration & CLI Reference](configuration.md#local-stdio-mode)
 - Explore all 13 tools: [13-Tool Hybrid Batch Harness Reference](tools-reference.md)
