@@ -20,17 +20,61 @@ pub struct PathGuard {
     protected_paths: Vec<PathBuf>,
     data_dir: PathBuf,
     block_destructive_shell: bool,
+    allowed_paths: Vec<PathBuf>,
 }
 
 impl PathGuard {
     pub fn new(data_dir: &Path, block_destructive_shell: bool) -> Self {
+        Self::with_allowed_paths(data_dir, block_destructive_shell, &[])
+    }
+
+    pub fn with_allowed_paths(
+        data_dir: &Path,
+        block_destructive_shell: bool,
+        raw_allowed: &[String],
+    ) -> Self {
         let canon_data = dunce::canonicalize(data_dir).unwrap_or_else(|_| lexical_clean(data_dir));
         let protected_paths = vec![canon_data.join("oauth_state.json")];
-        Self {
+        let mut guard = Self {
             protected_paths,
             data_dir: canon_data,
             block_destructive_shell,
+            allowed_paths: Vec::new(),
+        };
+        guard.set_allowed_paths(raw_allowed);
+        guard
+    }
+
+    pub fn set_allowed_paths(&mut self, raw_allowed: &[String]) {
+        let mut normalized = Vec::new();
+        for raw in raw_allowed {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = normalize_scope_path(trimmed);
+            if !normalized.iter().any(|existing: &PathBuf| paths_equal(existing, &p)) {
+                normalized.push(p);
+            }
         }
+        self.allowed_paths = normalized;
+    }
+
+    pub fn allowed_paths(&self) -> &[PathBuf] {
+        &self.allowed_paths
+    }
+
+    pub fn is_restricted(&self) -> bool {
+        !self.allowed_paths.is_empty()
+    }
+
+    pub fn is_path_allowed(&self, resolved: &Path) -> bool {
+        if self.allowed_paths.is_empty() {
+            return true;
+        }
+        self.allowed_paths
+            .iter()
+            .any(|root| path_is_within(resolved, root))
     }
 
     /// Resolve a user/model-supplied path relative to `base_cwd` across any local directory,
@@ -86,6 +130,21 @@ impl PathGuard {
             bail!(
                 "access to laca's internal OAuth secret state '{}' is forbidden",
                 resolved.display()
+            );
+        }
+
+        // Enforce optional granted scopes (empty allowed_paths = whole machine granted)
+        if !self.is_path_allowed(&resolved) {
+            let scopes = self
+                .allowed_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "access denied: '{}' is outside the granted scopes [{}]. Manage allowed directories/drives in the loopback dashboard under Access Scopes.",
+                resolved.display(),
+                scopes
             );
         }
 
@@ -236,6 +295,26 @@ pub fn has_likely_secret(content: &str) -> Option<&'static str> {
     None
 }
 
+pub fn normalize_scope_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    // Handle Windows bare drive letters like `D:` -> `D:\`
+    let adjusted = if cfg!(windows)
+        && trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    };
+    let expanded = expand_tilde(&adjusted);
+    if expanded.exists() {
+        dunce::canonicalize(&expanded).unwrap_or_else(|_| lexical_clean(&expanded))
+    } else {
+        lexical_clean(&expanded)
+    }
+}
+
 pub fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
         && let Some(home) = dirs::home_dir()
@@ -289,15 +368,19 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
 
 fn path_is_within(path: &Path, root: &Path) -> bool {
     if cfg!(windows) {
-        let p = path.to_string_lossy().to_lowercase();
-        let r = root
+        let p = path.to_string_lossy().replace('/', "\\").to_lowercase();
+        let r_trimmed = root
             .to_string_lossy()
+            .replace('/', "\\")
             .to_lowercase()
-            .trim_end_matches(['\\', '/'])
+            .trim_end_matches('\\')
             .to_string();
-        p == r
-            || p.strip_prefix(&r)
-                .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
+        if r_trimmed.is_empty() {
+            return true;
+        }
+        p.trim_end_matches('\\') == r_trimmed
+            || p.strip_prefix(&r_trimmed)
+                .is_some_and(|rest| rest.starts_with('\\'))
     } else {
         path.starts_with(root)
     }
@@ -382,5 +465,40 @@ mod tests {
 
         headers.insert("x-forwarded-for", "1.2.3.4".parse().unwrap());
         assert!(!is_strict_local_request(loopback, &headers));
+    }
+
+    #[test]
+    fn allowed_paths_restricts_access_and_empty_grants_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let allowed_dir = tmp.path().join("allowed");
+        let sibling_dir = tmp.path().join("allowed_evil");
+        let outside_dir = tmp.path().join("secret_outside");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(data_dir.join("oauth_state.json"), "{}").unwrap();
+
+        let mut guard = PathGuard::with_allowed_paths(
+            &data_dir,
+            true,
+            &[allowed_dir.display().to_string()],
+        );
+        assert!(guard.is_restricted());
+
+        // Inside allowed scope works (existing and new nested file)
+        assert!(guard.resolve_path("src/lib.rs", &allowed_dir, AccessMode::Write).is_ok());
+
+        // Outside scope, sibling prefix trick, and `..` traversal are rejected
+        assert!(guard.resolve_path("../secret_outside/a.txt", &allowed_dir, AccessMode::Read).is_err());
+        assert!(guard.resolve_path(&sibling_dir.join("a.txt").display().to_string(), &allowed_dir, AccessMode::Read).is_err());
+        assert!(guard.resolve_path(&outside_dir.join("a.txt").display().to_string(), &allowed_dir, AccessMode::Write).is_err());
+
+        // Clearing allowed_paths restores full access (while keeping oauth_state.json protected)
+        guard.set_allowed_paths(&[]);
+        assert!(!guard.is_restricted());
+        assert!(guard.resolve_path(&outside_dir.join("a.txt").display().to_string(), &allowed_dir, AccessMode::Read).is_ok());
+        assert!(guard.resolve_path(&data_dir.join("oauth_state.json").display().to_string(), &allowed_dir, AccessMode::Read).is_err());
     }
 }

@@ -464,20 +464,34 @@ impl AppState {
             &config.downstream_mcp,
             &data_dir,
         ));
-        let guard = PathGuard::new(&data_dir, config.security.block_destructive_shell);
+        let guard = PathGuard::with_allowed_paths(
+            &data_dir,
+            config.security.block_destructive_shell,
+            &config.security.allowed_paths,
+        );
+        let initial_cwd = if guard.is_restricted() && !guard.is_path_allowed(&default_cwd) {
+            guard
+                .allowed_paths()
+                .iter()
+                .find(|p| p.is_dir())
+                .cloned()
+                .unwrap_or_else(|| default_cwd.clone())
+        } else {
+            default_cwd.clone()
+        };
 
         let mut sessions = HashMap::new();
         sessions.insert(
             "default".to_string(),
-            SessionState::new("default".to_string(), default_cwd.clone()),
+            SessionState::new("default".to_string(), initial_cwd.clone()),
         );
         // Restore persisted OAuth client-scoped sessions (`client:*`) so CWD and read_files survive
         // both Gemini Web worker session rotations and `laca` restarts.
         for (sid, saved) in load_persisted_sessions(&data_dir) {
-            let effective_cwd = if saved.cwd.is_dir() {
+            let effective_cwd = if saved.cwd.is_dir() && guard.is_path_allowed(&saved.cwd) {
                 saved.cwd
             } else {
-                default_cwd.clone()
+                initial_cwd.clone()
             };
             let mut st = SessionState::new(sid.clone(), effective_cwd);
             st.read_files = saved.read_files;
@@ -514,12 +528,51 @@ impl AppState {
         }))
     }
 
+    pub fn snap_cwd_to_allowed(&self, cwd: PathBuf) -> PathBuf {
+        let guard = self.guard.read();
+        if !guard.is_restricted() || guard.is_path_allowed(&cwd) {
+            return cwd;
+        }
+        guard
+            .allowed_paths()
+            .iter()
+            .find(|p| p.is_dir())
+            .cloned()
+            .unwrap_or(cwd)
+    }
+
+    pub fn snap_all_sessions_to_allowed(&self) {
+        let guard = self.guard.read();
+        if !guard.is_restricted() {
+            return;
+        }
+        let Some(fallback) = guard.allowed_paths().iter().find(|p| p.is_dir()).cloned() else {
+            return;
+        };
+        let mut changed_persisted = false;
+        {
+            let mut map = self.sessions.write();
+            for (sid, s) in map.iter_mut() {
+                if !guard.is_path_allowed(&s.cwd) {
+                    s.cwd = fallback.clone();
+                    if should_persist_session(sid) {
+                        changed_persisted = true;
+                    }
+                }
+            }
+        }
+        drop(guard);
+        if changed_persisted {
+            self.persist_sessions();
+        }
+    }
+
     pub fn ensure_session(&self, session_id: &str) -> PathBuf {
         let mut map = self.sessions.write();
         if let Some(s) = map.get(session_id) {
-            return s.cwd.clone();
+            return self.snap_cwd_to_allowed(s.cwd.clone());
         }
-        let default_cwd = self.default_cwd.clone();
+        let default_cwd = self.snap_cwd_to_allowed(self.default_cwd.clone());
         map.insert(
             session_id.to_string(),
             SessionState::new(session_id.to_string(), default_cwd.clone()),
@@ -528,11 +581,13 @@ impl AppState {
     }
 
     pub fn session_cwd(&self, session_id: &str) -> PathBuf {
-        self.sessions
+        let raw = self
+            .sessions
             .read()
             .get(session_id)
             .map(|s| s.cwd.clone())
-            .unwrap_or_else(|| self.default_cwd.clone())
+            .unwrap_or_else(|| self.default_cwd.clone());
+        self.snap_cwd_to_allowed(raw)
     }
 
     pub fn set_session_cwd(&self, session_id: &str, new_cwd: PathBuf) {

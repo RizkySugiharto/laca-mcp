@@ -17,6 +17,7 @@ Files stored under `<data_dir>`:
 | :--- | :--- |
 | `config.toml` | User configuration written by `laca setup` or edited manually |
 | `oauth_state.json` | 6-digit Setup PIN, registered OAuth 2.1 clients, active tokens (`0600` on Unix; **blocked by `PathGuard`**) |
+| `update_check.json` | Cached latest stable GitHub Release metadata for passive update notices (24h TTL) |
 | `spillovers/` | Content-addressed oversized tool outputs (`<snip_id>.txt`), `_index.json`, and working-memory `_notes.json` |
 | `cache/repomap/` | Per-root Tree-sitter AST tag caches (`<sha256-16>.json`) keyed by file `mtime` + byte size |
 | `bin/tailscale/` | Fallback rootless Tailscale binaries (when OS package-manager install is unavailable or `tailscale_install_mode = "userspace"`) |
@@ -84,6 +85,28 @@ Manages OS login autostart for `laca start`.
 | `disable` / `off` | Removes the OS autostart file |
 | `status` | Reports whether autostart is enabled and prints the file path |
 
+### `laca update`
+
+Checks for or installs the latest stable release of `laca`. Auto-detects standalone binaries (GitHub Releases with mandatory SHA-256 verification and pre-swap `--version` smoke check), `npm` cache launchers (`npm install -g laca-mcp@<version>` or `npx` hint), `.cargo/bin` installs (`cargo install --git ... --tag v<version> --force`), and local `target/` source builds.
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--check` | `false` | Check current vs latest stable version without modifying binaries |
+| `--version <TAG>` | *(latest stable)* | Pin or downgrade to a specific release tag (e.g. `0.3.0` or `v0.3.0`) |
+| `-y, --yes` | `false` | Skip interactive confirmation prompt |
+| `--source <SRC>` | `auto` | Force update channel: `auto`, `github`, `npm`, or `cargo` |
+| `--repo <OWNER/REPO>` | `RizkySugiharto/laca-mcp` | Override GitHub repository (env: `LACA_REPO`) |
+
+### `laca uninstall`
+
+Removes `laca` cleanly according to its detected install channel (standalone binary + Windows User `PATH` entry, global `npm uninstall -g laca-mcp`, `cargo uninstall local-agentic-coding-assistant-mcp`, or skips binary deletion for local `target/` builds) and disables OS login autostart. Preserves `<data_dir>` by default unless `--purge` is passed or confirmed interactively. Never uninstalls system Tailscale or wipes system Funnel routes.
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--dry-run` | `false` | Preview every file, PATH entry, and command without modifying disk |
+| `-y, --yes` | `false` | Skip interactive confirmation prompts (preserves `<data_dir>` unless `--purge` is set) |
+| `--purge` | `false` | Also delete `<data_dir>` (`config.toml`, OAuth tokens, spillovers, caches) and binary cache |
+
 ---
 
 ## Complete `config.toml` Reference
@@ -110,6 +133,8 @@ require_read_before_edit = true
 # Optional extra OAuth 2.1 redirect URIs (exact HTTPS URLs or HTTPS non-root prefixes ending in `/`)
 # Rejects wildcards, bare origins, credentials, queries, fragments, and non-HTTPS non-loopback entries
 extra_oauth_redirect_prefixes = []
+# Optional granted directories/drives (empty = whole machine granted). Manage live from the dashboard Access Scopes tab.
+allowed_paths = []
 
 [tunnel]
 # "tailscale" | "cloudflared" | "none"
@@ -168,6 +193,10 @@ auto_import_local_configs = true
 # args = ["-y", "some-mcp-server"]
 # env = { API_KEY = "..." }
 # disabled = false
+
+[update]
+# Non-blocking passive update check against GitHub Releases on `laca start` (24h cache TTL)
+check_on_startup = true
 ```
 
 ---
@@ -182,7 +211,8 @@ auto_import_local_configs = true
 | `GEMINI_API_KEY` | Auto-detected fallback for `Agent` (`https://generativelanguage.googleapis.com/v1beta/openai`, `gemini-2.5-flash`) |
 | `OPENAI_API_KEY` | Auto-detected fallback for `Agent` (`https://api.openai.com/v1`, `gpt-4.1-mini`) |
 | `RUST_LOG` | Configures `tracing` log level on `stderr` (default `info`, e.g. `RUST_LOG=debug`) |
-| `LACA_REPO` / `LACA_VERSION` / `LACA_INSTALL_DIR` | Used by `install.ps1`, `install.sh`, and `npx laca-mcp` |
+| `LACA_REPO` / `LACA_VERSION` / `LACA_INSTALL_DIR` | Used by `laca update`, `install.ps1`, `install.sh`, and `npx laca-mcp` |
+| `LACA_NO_UPDATE_CHECK` | Set to `1` to disable passive background update checks on `laca start` |
 
 ---
 

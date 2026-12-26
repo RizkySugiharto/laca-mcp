@@ -61,9 +61,30 @@ pub async fn api_local_status(
     let static_creds = state.oauth.static_client_credentials();
     let events = state.recent_events();
     let tasks = state.bg_tasks.list();
+    let update = crate::update::load_cached_update_info(&state.data_dir);
+    let allowed_paths: Vec<Value> = state
+        .guard
+        .read()
+        .allowed_paths()
+        .iter()
+        .map(|p| {
+            let is_drive = p.parent().is_none();
+            json!({
+                "path": p.display().to_string(),
+                "kind": if is_drive { "drive" } else { "directory" },
+                "exists": p.is_dir(),
+            })
+        })
+        .collect();
+    let fs_access = if allowed_paths.is_empty() {
+        "any_directory"
+    } else {
+        "restricted"
+    };
 
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "update": update,
         "server_name": cfg.server.server_name,
         "local_url": format!("http://{}:{}/mcp", cfg.server.host, cfg.server.port),
         "tunnel": tunnel,
@@ -71,7 +92,8 @@ pub async fn api_local_status(
         "static_client": static_creds.map(|(id, secret)| json!({ "client_id": id, "client_secret": secret })),
         "active_tokens": state.oauth.active_token_count(),
         "oauth_clients": clients,
-        "filesystem_access": "any_directory",
+        "filesystem_access": fs_access,
+        "allowed_paths": allowed_paths,
         "default_cwd": state.default_cwd.display().to_string(),
         "active_cwds": state.active_session_cwds(),
         "trust_annotations": cfg.security.trust_annotations,
@@ -177,6 +199,449 @@ pub async fn api_revoke_all(
         false,
     );
     Json(json!({ "ok": true, "revoked_tokens": revoked, "setup_pin": new_pin })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ManageScopesRequest {
+    pub action: String,
+    pub path: Option<String>,
+    pub paths: Option<Vec<String>>,
+}
+
+fn scope_paths_equal(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.trim()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .eq_ignore_ascii_case(b.trim().replace('/', "\\").trim_end_matches('\\'))
+    } else {
+        a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/')
+    }
+}
+
+pub async fn api_manage_scopes(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<ManageScopesRequest>,
+) -> Response {
+    if let Err(r) = require_loopback(peer, &headers) {
+        return r;
+    }
+
+    let action = req.action.trim().to_ascii_lowercase();
+    let mut updated_paths: Vec<String> = state.config.read().security.allowed_paths.clone();
+
+    match action.as_str() {
+        "add" => {
+            let raw = req.path.as_deref().unwrap_or("").trim();
+            if raw.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "Path must not be empty." })),
+                )
+                    .into_response();
+            }
+            let normalized = crate::security::normalize_scope_path(raw);
+            if !normalized.is_dir() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "error": format!("Directory or drive '{}' does not exist.", normalized.display())
+                    })),
+                )
+                    .into_response();
+            }
+            let norm_str = normalized.display().to_string();
+            if !updated_paths
+                .iter()
+                .any(|existing| scope_paths_equal(existing, &norm_str))
+            {
+                updated_paths.push(norm_str.clone());
+            }
+            state.record_event(
+                "security.scopes",
+                format!("granted scope {norm_str}"),
+                None,
+                None,
+                false,
+            );
+        }
+        "remove" => {
+            let raw = req.path.as_deref().unwrap_or("").trim();
+            if raw.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "Path must not be empty." })),
+                )
+                    .into_response();
+            }
+            let normalized = crate::security::normalize_scope_path(raw)
+                .display()
+                .to_string();
+            updated_paths.retain(|existing| {
+                !scope_paths_equal(existing, raw) && !scope_paths_equal(existing, &normalized)
+            });
+            state.record_event(
+                "security.scopes",
+                format!("removed scope {normalized}"),
+                None,
+                None,
+                false,
+            );
+        }
+        "clear" => {
+            updated_paths.clear();
+            state.record_event(
+                "security.scopes",
+                "cleared all scopes (full local access granted)",
+                None,
+                None,
+                false,
+            );
+        }
+        "set" => {
+            let incoming = req.paths.unwrap_or_default();
+            let mut next = Vec::new();
+            for raw in incoming {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let normalized = crate::security::normalize_scope_path(trimmed);
+                if !normalized.is_dir() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "ok": false,
+                            "error": format!("Directory or drive '{}' does not exist.", normalized.display())
+                        })),
+                    )
+                        .into_response();
+                }
+                let norm_str = normalized.display().to_string();
+                if !next.iter().any(|e: &String| scope_paths_equal(e, &norm_str)) {
+                    next.push(norm_str);
+                }
+            }
+            updated_paths = next;
+            state.record_event(
+                "security.scopes",
+                format!("updated granted scopes ({} item(s))", updated_paths.len()),
+                None,
+                None,
+                false,
+            );
+        }
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "Unsupported action (use add, remove, clear, or set)." })),
+            )
+                .into_response();
+        }
+    }
+
+    {
+        let mut cfg = state.config.write();
+        cfg.security.allowed_paths = updated_paths.clone();
+        if let Err(err) = cfg.save(&state.data_dir) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("Failed saving config.toml: {err}") })),
+            )
+                .into_response();
+        }
+    }
+    state.guard.write().set_allowed_paths(&updated_paths);
+    state.snap_all_sessions_to_allowed();
+
+    Json(json!({
+        "ok": true,
+        "allowed_paths": updated_paths,
+        "filesystem_access": if updated_paths.is_empty() { "any_directory" } else { "restricted" }
+    }))
+    .into_response()
+}
+
+fn detect_os_drives() -> Vec<(String, std::path::PathBuf)> {
+    let mut drives = Vec::new();
+    #[cfg(windows)]
+    {
+        for letter in b'A'..=b'Z' {
+            let root = format!("{}:\\", letter as char);
+            let p = std::path::PathBuf::from(&root);
+            if p.is_dir() {
+                drives.push((format!("Drive {}:", letter as char), p));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        drives.push(("Root /".to_string(), std::path::PathBuf::from("/")));
+        if let Ok(entries) = std::fs::read_dir("/Volumes") {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir()
+                    && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                {
+                    drives.push((format!("Volume {name}"), p));
+                }
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        drives.push(("Root /".to_string(), std::path::PathBuf::from("/")));
+        for base in ["/mnt", "/media"] {
+            if let Ok(entries) = std::fs::read_dir(base) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir()
+                        && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    {
+                        drives.push((format!("{base}/{name}"), p));
+                    }
+                }
+            }
+        }
+    }
+    drives
+}
+
+pub async fn api_fs_roots(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_loopback(peer, &headers) {
+        return r;
+    }
+    let guard = state.guard.read();
+    let granted_exact = |p: &std::path::Path| -> bool {
+        let s = p.display().to_string();
+        guard
+            .allowed_paths()
+            .iter()
+            .any(|g| scope_paths_equal(&g.display().to_string(), &s))
+    };
+
+    let drives: Vec<Value> = detect_os_drives()
+        .into_iter()
+        .map(|(label, path)| {
+            json!({
+                "label": label,
+                "path": path.display().to_string(),
+                "kind": "drive",
+                "granted": granted_exact(&path),
+            })
+        })
+        .collect();
+
+    let mut anchors = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        let canon = dunce::canonicalize(&home).unwrap_or(home);
+        anchors.push(json!({
+            "label": "Home",
+            "path": canon.display().to_string(),
+            "kind": "anchor",
+            "granted": granted_exact(&canon),
+        }));
+    }
+    anchors.push(json!({
+        "label": "Launch CWD",
+        "path": state.default_cwd.display().to_string(),
+        "kind": "anchor",
+        "granted": granted_exact(&state.default_cwd),
+    }));
+
+    Json(json!({
+        "drives": drives,
+        "anchors": anchors,
+    }))
+    .into_response()
+}
+
+struct PickDialogGuard;
+
+impl Drop for PickDialogGuard {
+    fn drop(&mut self) {
+        PICK_DIALOG_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+static PICK_DIALOG_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+async fn run_native_folder_picker() -> Result<Option<String>, String> {
+    let timeout = std::time::Duration::from_secs(120);
+
+    #[cfg(windows)]
+    {
+        let script = concat!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+            "Add-Type -AssemblyName System.Windows.Forms; ",
+            "$owner = New-Object System.Windows.Forms.Form; ",
+            "$owner.TopMost = $true; ",
+            "$owner.StartPosition = 'CenterScreen'; ",
+            "$owner.Width = 0; $owner.Height = 0; ",
+            "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; ",
+            "$dlg.Description = 'Select a folder or drive to grant to LACA'; ",
+            "$dlg.RootFolder = [System.Environment+SpecialFolder]::MyComputer; ",
+            "$dlg.ShowNewFolderButton = $false; ",
+            "try { ",
+            "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { ",
+            "[Console]::Write($dlg.SelectedPath) ",
+            "} ",
+            "} finally { $dlg.Dispose(); $owner.Dispose() }"
+        );
+        let mut cmd = tokio::process::Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(0x0800_0000);
+        let output = tokio::time::timeout(timeout, cmd.output())
+            .await
+            .map_err(|_| "Folder picker timed out after 120s.".to_string())?
+            .map_err(|e| format!("Failed launching Windows folder picker: {e}"))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "Windows folder picker exited with an error.".to_string()
+            } else {
+                err
+            });
+        }
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Ok(if chosen.is_empty() { None } else { Some(chosen) });
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = tokio::process::Command::new("osascript");
+        cmd.args([
+            "-e",
+            r#"POSIX path of (choose folder with prompt "Select a folder to grant to LACA")"#,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        let output = tokio::time::timeout(timeout, cmd.output())
+            .await
+            .map_err(|_| "Folder picker timed out after 120s.".to_string())?
+            .map_err(|e| format!("Failed launching macOS folder picker: {e}"))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            if err.contains("(-128)") || err.to_ascii_lowercase().contains("cancel") {
+                return Ok(None);
+            }
+            return Err(err.trim().to_string());
+        }
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Ok(if chosen.is_empty() { None } else { Some(chosen) });
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let candidates: &[(&str, &[&str])] = &[
+            (
+                "zenity",
+                &[
+                    "--file-selection",
+                    "--directory",
+                    "--title=Select a folder to grant to LACA",
+                ],
+            ),
+            (
+                "kdialog",
+                &[
+                    "--getexistingdirectory",
+                    ".",
+                    "--title",
+                    "Select a folder to grant to LACA",
+                ],
+            ),
+        ];
+        let mut saw_tool = false;
+        for (bin, args) in candidates {
+            let mut cmd = tokio::process::Command::new(bin);
+            cmd.args(*args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let out_res = match tokio::time::timeout(timeout, cmd.output()).await {
+                Ok(Ok(o)) => o,
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(Err(e)) => return Err(format!("Failed launching {bin}: {e}")),
+                Err(_) => return Err("Folder picker timed out after 120s.".to_string()),
+            };
+            saw_tool = true;
+            if out_res.status.success() {
+                let chosen = String::from_utf8_lossy(&out_res.stdout).trim().to_string();
+                return Ok(if chosen.is_empty() { None } else { Some(chosen) });
+            }
+            if out_res.status.code() == Some(1) {
+                return Ok(None);
+            }
+            let err = String::from_utf8_lossy(&out_res.stderr).trim().to_string();
+            if !err.is_empty() {
+                return Err(format!("{bin} failed: {err}"));
+            }
+        }
+        if !saw_tool {
+            return Err("No native Linux folder picker found (install `zenity` or `kdialog`, or enter the path manually).".to_string());
+        }
+        return Ok(None);
+    }
+
+    #[allow(unreachable_code)]
+    Err("Native folder picker is not supported on this OS.".to_string())
+}
+
+pub async fn api_fs_pick(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_loopback(peer, &headers) {
+        return r;
+    }
+    if PICK_DIALOG_ACTIVE
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "A folder picker dialog is already open." })),
+        )
+            .into_response();
+    }
+    let _guard = PickDialogGuard;
+
+    match run_native_folder_picker().await {
+        Ok(Some(path)) => Json(json!({
+            "ok": true,
+            "cancelled": false,
+            "path": path,
+        }))
+        .into_response(),
+        Ok(None) => Json(json!({
+            "ok": true,
+            "cancelled": true,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
 }
 
 const BRAND_MARK_SVG: &str = r#"<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M4 4H10V14H20V20H4V4Z" fill="currentColor"/><rect x="14" y="4" width="6" height="6" fill="currentColor"/></svg>"#;
@@ -468,6 +933,28 @@ pub fn render_consent_page(
     error: Option<&str>,
 ) -> String {
     let default_cwd = escape_html(&state.default_cwd.display().to_string());
+    let allowed_list: Vec<String> = state
+        .guard
+        .read()
+        .allowed_paths()
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    let (fs_spec_class, fs_spec_text) = if allowed_list.is_empty() {
+        (
+            "warn",
+            "Full local machine access (any directory)".to_string(),
+        )
+    } else {
+        (
+            "ok",
+            format!(
+                "Restricted to {} granted scope(s): {}",
+                allowed_list.len(),
+                escape_html(&allowed_list.join(", "))
+            ),
+        )
+    };
     let err_banner = error
         .map(|e| {
             format!(
@@ -581,6 +1068,7 @@ h1 {{
   min-width: 0;
 }}
 .spec-val.warn {{ color: var(--warn); }}
+.spec-val.ok {{ color: var(--ok); }}
 .field-label {{
   display: block;
   font-family: var(--font-mono);
@@ -696,7 +1184,7 @@ h1 {{
       </div>
       <div class="spec-row">
         <span class="spec-key">Filesystem</span>
-        <span class="spec-val warn">Full local machine access (any directory)</span>
+        <span class="spec-val {fs_spec_class}">{fs_spec_text}</span>
       </div>
       <div class="spec-row">
         <span class="spec-key">Starting CWD</span>
@@ -2094,9 +2582,100 @@ tbody td {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .btn:active, .modal, .toast { transform: none !important; }
-  .btn, .modal, .modal-backdrop, .toast, .tab-btn, .tunnel-note { transition-duration: 120ms !important; }
+  .btn:active, .scope-chip:active, .modal, .toast { transform: none !important; }
+  .btn, .scope-chip, .modal, .modal-backdrop, .toast, .tab-btn, .tunnel-note { transition-duration: 120ms !important; }
   .laca-spinner, .status-pulse { animation: none !important; }
+}
+
+.scope-policy-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-inset);
+}
+.scope-policy-copy {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--fg);
+}
+.scope-add-bar {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 8px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-panel);
+}
+.scope-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  padding: 0 12px;
+  background: var(--bg-inset);
+  color: var(--fg);
+  border: 1px solid var(--line-strong);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.scope-input::placeholder { color: var(--fg-dim); }
+.scope-roots {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-panel);
+}
+.scope-roots-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+  margin-right: 4px;
+}
+.scope-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 10px;
+  background: var(--bg-inset);
+  color: var(--fg);
+  border: 1px solid var(--line-strong);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease, transform 160ms var(--ease-out);
+}
+.scope-chip:active { transform: scale(0.97); }
+.scope-chip.is-granted {
+  border-color: var(--ok-line);
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+@media (hover: hover) and (pointer: fine) {
+  .scope-chip:hover { border-color: var(--accent); color: var(--fg); }
+  .scope-chip.is-granted:hover { border-color: var(--ok); }
+}
+.hero-fs-btn {
+  cursor: pointer;
+  background: transparent;
+  transition: border-color 140ms ease, transform 160ms var(--ease-out);
+}
+.hero-fs-btn:active { transform: scale(0.97); }
+@media (max-width: 768px) {
+  .scope-add-bar { grid-template-columns: 1fr; }
+  .scope-input, .scope-chip { min-height: 44px; }
 }
 
 .hidden { display: none !important; }
@@ -2185,6 +2764,13 @@ tbody td {
     <span id="sync-error-msg">Unable to reach /api/local/status.</span>
     <button class="btn" type="button" id="btn-retry-sync">Retry</button>
   </div>
+  <div id="update-banner" class="status-banner hidden" role="status">
+    <span id="update-banner-msg">A newer stable version of laca is available.</span>
+    <div class="copy-bar-actions">
+      <a id="update-release-link" class="btn" href="https://github.com/RizkySugiharto/laca-mcp/releases/latest" target="_blank" rel="noreferrer">Release notes</a>
+      <button class="btn btn-primary" type="button" id="btn-copy-update-cmd">Copy update cmd</button>
+    </div>
+  </div>
   <section class="hero-grid" aria-label="Connection and Approval PIN">
     <div class="hero-main">
       <div class="watermark" aria-hidden="true">01</div>
@@ -2192,7 +2778,7 @@ tbody td {
         <h1>Control Plane</h1>
         <span class="tag plain" id="server-name">laca</span>
       </div>
-      <p class="hero-desc">Paste the active MCP endpoint into Gemini Web Settings under Developer Mode or Connected Apps. Public tunnel requests are blocked from this interface.</p>
+      <p class="hero-desc">Paste the active MCP endpoint into Gemini Web, ChatGPT Web, Claude Web, or Grok Web connectors. Public tunnel requests are blocked from this interface.</p>
       <div class="field-head">
         <span>MCP Endpoint URL</span>
         <span id="endpoint-kind">LOCAL</span>
@@ -2242,7 +2828,7 @@ tbody td {
       <div class="pin-meta">
         <div class="kv-inline">
           <span class="k">Filesystem</span>
-          <span class="tag ok plain">Any directory</span>
+          <button type="button" id="hero-fs-btn" class="tag ok plain hero-fs-btn" title="Manage granted directories and drives">Any directory</button>
         </div>
         <div class="kv-inline">
           <span class="k">Confirmations</span>
@@ -2294,6 +2880,9 @@ tbody td {
         <button class="tab-btn" role="tab" type="button" id="tab-clients" aria-selected="false" data-tab="clients">
           OAuth &amp; MCPs <span class="tab-count" id="count-clients">0</span>
         </button>
+        <button class="tab-btn" role="tab" type="button" id="tab-scopes" aria-selected="false" data-tab="scopes">
+          Access Scopes <span class="tab-count" id="count-scopes">ALL</span>
+        </button>
       </div>
       <div class="console-tools">
         <label for="search-box" class="sr-only">Filter active tab</label>
@@ -2331,7 +2920,7 @@ tbody td {
       </div>
       <div id="events-empty" class="empty-state hidden">
         <strong>No matching events</strong>
-        <span>Connect Gemini Web or clear your filter to view live MCP and OAuth traffic.</span>
+        <span>Connect a remote MCP client or clear your filter to view live MCP and OAuth traffic.</span>
       </div>
     </div>
 
@@ -2469,6 +3058,55 @@ tbody td {
         <span>Clients registered via RFC 7591 DCR appear here after connecting.</span>
       </div>
     </div>
+
+    <!-- ACCESS SCOPES TAB -->
+    <div id="panel-scopes" class="panel-body hidden" role="tabpanel" aria-labelledby="tab-scopes">
+      <div class="scope-policy-bar">
+        <div class="scope-policy-copy">
+          <span id="scope-policy-tag" class="tag ok plain">UNRESTRICTED</span>
+          <span id="scope-policy-desc">No scopes configured — whole local machine is granted (OAuth secrets &amp; raw devices remain blocked).</span>
+        </div>
+        <div class="panel-actions">
+          <button class="btn btn-danger hidden" type="button" id="btn-scopes-clear">Clear All (Full Access)</button>
+        </div>
+      </div>
+
+      <form class="scope-add-bar" id="scope-add-form">
+        <label for="scope-input" class="sr-only">Directory or drive path to grant</label>
+        <input id="scope-input" class="scope-input" type="text" placeholder="Add directory or drive (e.g. D:\Projects, E:\, /Users/me/code)..." autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" />
+        <button class="btn btn-primary" type="submit" id="btn-scope-add">Grant Scope</button>
+        <button class="btn" type="button" id="btn-browse-folder">Browse…</button>
+      </form>
+
+      <div class="scope-roots" id="scope-roots-strip" aria-label="Detected drives and quick folders">
+        <span class="scope-roots-label">Quick Grant</span>
+        <span class="td-muted mono" style="font-size:11px;">Loading drives...</span>
+      </div>
+
+      <div class="table-scroll">
+        <table class="tbl-scopes">
+          <colgroup>
+            <col style="width:62%;" />
+            <col style="width:14%;" />
+            <col style="width:12%;" />
+            <col style="width:12%;" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>Granted Scope Path</th>
+              <th>Type</th>
+              <th>Status</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="scopes-body"></tbody>
+        </table>
+      </div>
+      <div id="scopes-empty" class="empty-state hidden">
+        <strong>Whole machine granted</strong>
+        <span>Add a directory or drive above to restrict MCP tools and Bash working directories to those scopes only.</span>
+      </div>
+    </div>
   </section>
 </main>
 
@@ -2553,7 +3191,9 @@ let toastStartedAt = 0;
 let toastPaused = false;
 let lastFocusBeforeModal = null;
 let currentMcpUrl = '';
+let currentPublicBaseUrl = '';
 let currentPin = '';
+let currentStaticSecret = '';
 let urlRevealed = false;
 let pinRevealed = false;
 let lastTunnelDetail = '';
@@ -2565,7 +3205,7 @@ const activeBtnTimers = new Map();
 const copyTimers = new WeakMap();
 const numFmt = new Intl.NumberFormat();
 
-const PROCESSING_STATES = new Set(['bootstrapping', 'installing', 'needs_login', 'needs_funnel_enable', 'starting', 'reconnecting']);
+const PROCESSING_STATES = new Set(['bootstrapping', 'installing', 'connecting', 'needs_login', 'configuring_funnel', 'needs_funnel_enable', 'starting', 'reconnecting']);
 function isTunnelProcessing(st) {
   return PROCESSING_STATES.has(String(st || '').toLowerCase());
 }
@@ -2581,10 +3221,18 @@ function fmtElapsed(ms) {
 function redactLogText(text, reveal) {
   let out = String(text == null ? '' : text);
   if (reveal) return out;
-  out = out.replace(/https?:\/\/\S+/gi, '[hidden]');
+  if (currentPublicBaseUrl) {
+    const escaped = currentPublicBaseUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(new RegExp(escaped + '[^\\s)\\]"\']*', 'gi'), '[hidden]');
+  }
+  out = out.replace(/https?:\/\/[^\s/)\]"']*\.(?:ts\.net|trycloudflare\.com)[^\s)\]"']*/gi, '[hidden]');
   if (currentPin && currentPin.length >= 4) {
     out = out.split(currentPin).join('••••••');
   }
+  if (currentStaticSecret && currentStaticSecret.length >= 8) {
+    out = out.split(currentStaticSecret).join('[hidden]');
+  }
+  out = out.replace(/\blaca_(?:at|rt)_[A-Za-z0-9_-]+/g, '[hidden]');
   return out;
 }
 function renderTunnelNote() {
@@ -2839,9 +3487,10 @@ function setTab(tab) {
     btn.setAttribute('aria-selected', selected ? 'true' : 'false');
     btn.setAttribute('tabindex', selected ? '0' : '-1');
   });
-  ['events', 'skills', 'tasks', 'clients'].forEach(id => {
+  ['events', 'skills', 'tasks', 'clients', 'scopes'].forEach(id => {
     document.getElementById('panel-' + id).classList.toggle('hidden', id !== tab);
   });
+  if (tab === 'scopes') loadScopeRoots();
   if (lastData) renderTables(lastData, true);
 }
 
@@ -2912,7 +3561,7 @@ function renderTables(d, force) {
       <td class="td-mono td-muted">${esc(lat)}</td>
     </tr>`;
   }).join('');
-  setEmptyState('events-empty', events.length === 0, Boolean(q && allEvents.length > 0), 'No events recorded yet', 'Connect Gemini Web to see live MCP and OAuth requests.');
+  setEmptyState('events-empty', events.length === 0, Boolean(q && allEvents.length > 0), 'No events recorded yet', 'Connect Gemini, ChatGPT, Claude, or Grok Web to see live MCP and OAuth requests.');
 
   // Skills
   const allSkills = d.skills || [];
@@ -3003,6 +3652,49 @@ function renderTables(d, force) {
     </tr>`;
   }).join('');
   setEmptyState('clients-empty', clients.length === 0, Boolean(q && allClients.length > 0), 'No registered OAuth clients', 'Clients registered via RFC 7591 DCR appear here after connecting.');
+
+  // Access Scopes
+  const allScopes = d.allowed_paths || [];
+  const scopes = allScopes.filter(sc =>
+    !q ||
+    String(sc.path || '').toLowerCase().includes(q) ||
+    String(sc.kind || '').toLowerCase().includes(q)
+  );
+  const restricted = allScopes.length > 0;
+  document.getElementById('count-scopes').textContent = restricted ? fmtNum(allScopes.length) : 'ALL';
+  const heroFs = document.getElementById('hero-fs-btn');
+  if (heroFs) {
+    heroFs.textContent = restricted ? `${fmtNum(allScopes.length)} ${allScopes.length === 1 ? 'scope' : 'scopes'}` : 'Any directory';
+    heroFs.className = 'tag plain hero-fs-btn ' + (restricted ? 'warn' : 'ok');
+  }
+  const policyTag = document.getElementById('scope-policy-tag');
+  const policyDesc = document.getElementById('scope-policy-desc');
+  const clearBtn = document.getElementById('btn-scopes-clear');
+  if (policyTag && policyDesc && clearBtn) {
+    if (restricted) {
+      policyTag.textContent = 'RESTRICTED';
+      policyTag.className = 'tag warn plain';
+      policyDesc.textContent = `Only ${fmtNum(allScopes.length)} granted ${allScopes.length === 1 ? 'scope is' : 'scopes are'} accessible (symlinks and Bash CWD enforced).`;
+      clearBtn.classList.remove('hidden');
+    } else {
+      policyTag.textContent = 'UNRESTRICTED';
+      policyTag.className = 'tag ok plain';
+      policyDesc.textContent = 'No scopes configured — whole local machine is granted (OAuth secrets & raw devices remain blocked).';
+      clearBtn.classList.add('hidden');
+    }
+  }
+  document.getElementById('scopes-body').innerHTML = scopes.map(sc => {
+    const p = sc.path || '';
+    const statusCls = sc.exists ? 'ok' : 'err';
+    const statusTxt = sc.exists ? 'Active' : 'Missing';
+    return `<tr>
+      <td class="td-mono">${cellBtn('Granted Scope', p)}</td>
+      <td><span class="tag plain">${esc(sc.kind || 'directory')}</span></td>
+      <td><span class="tag ${statusCls}">${statusTxt}</span></td>
+      <td><button class="btn" type="button" data-remove-scope="${esc(p)}">Remove</button></td>
+    </tr>`;
+  }).join('');
+  setEmptyState('scopes-empty', scopes.length === 0, Boolean(q && allScopes.length > 0), 'Whole machine granted', 'Add a directory or drive above to restrict MCP tools and Bash working directories to those scopes only.');
 }
 
 async function loadStatus() {
@@ -3014,6 +3706,22 @@ async function loadStatus() {
 
     document.getElementById('sync-error').classList.add('hidden');
     document.getElementById('meta-version').textContent = 'V' + (d.version || '--');
+    const updBanner = document.getElementById('update-banner');
+    if (d.update && d.update.update_available && d.update.latest_version) {
+      document.getElementById('update-banner-msg').textContent =
+        'Update available: v' + (d.version || '--') + ' -> v' + d.update.latest_version + '. Run `laca update` to upgrade.';
+      const relHref = safeHref(d.update.release_url || '');
+      const relLink = document.getElementById('update-release-link');
+      if (relHref) {
+        relLink.href = relHref;
+        relLink.classList.remove('hidden');
+      } else {
+        relLink.classList.add('hidden');
+      }
+      updBanner.classList.remove('hidden');
+    } else {
+      updBanner.classList.add('hidden');
+    }
     const srv = document.getElementById('server-name');
     srv.textContent = d.server_name || 'laca';
     srv.title = d.server_name || 'laca';
@@ -3034,7 +3742,9 @@ async function loadStatus() {
     const isPublic = Boolean(t.mcp_url && t.state === 'running');
     document.getElementById('endpoint-kind').textContent = isPublic ? 'PUBLIC HTTPS TUNNEL' : 'LOCAL ONLY';
     currentMcpUrl = isPublic ? t.mcp_url : (d.local_url || t.mcp_url || '');
+    currentPublicBaseUrl = t.public_url ? String(t.public_url).replace(/\/+$/, '') : '';
     currentPin = d.setup_pin || '';
+    currentStaticSecret = (d.static_client && d.static_client.client_secret) ? String(d.static_client.client_secret) : '';
     renderSecrets();
     document.getElementById('shell-name').textContent = d.shell || '--';
 
@@ -3097,6 +3807,7 @@ document.getElementById('btn-rescan-skills').addEventListener('click', (e) => po
 document.getElementById('btn-refresh-mcps').addEventListener('click', (e) => postAction('/api/local/downstream/refresh', 'Downstream MCPs refreshed.', e.currentTarget));
 document.getElementById('btn-refresh-now').addEventListener('click', () => loadStatus());
 document.getElementById('btn-retry-sync').addEventListener('click', () => loadStatus());
+document.getElementById('btn-copy-update-cmd').addEventListener('click', (e) => copyRaw('laca update', 'Update command', e.currentTarget));
 document.getElementById('search-box').addEventListener('input', () => { if (lastData) renderTables(lastData, true); });
 
 const tabButtons = Array.from(document.querySelectorAll('.tab-btn'));
@@ -3160,6 +3871,107 @@ document.addEventListener('click', (e) => {
 document.getElementById('btn-inspect-close').addEventListener('click', closeInspect);
 document.getElementById('btn-inspect-copy').addEventListener('click', (e) => copyRaw(inspectValue, 'Value', e.currentTarget));
 inspectModal.addEventListener('click', (e) => { if (e.target === inspectModal) closeInspect(); });
+
+// Access Scopes management + native OS folder picker
+async function postScopeAction(payload, okMsg) {
+  try {
+    const r = await fetch('/api/local/scopes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok || body.ok === false) {
+      throw new Error(body.error || ('HTTP ' + r.status));
+    }
+    showToast(okMsg);
+    await loadStatus();
+    await loadScopeRoots();
+  } catch (err) {
+    showToast('Scope update failed: ' + err.message, true);
+  }
+}
+
+async function loadScopeRoots() {
+  const strip = document.getElementById('scope-roots-strip');
+  if (!strip) return;
+  try {
+    const r = await fetch('/api/local/fs/roots');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const data = await r.json();
+    const items = [...(data.anchors || []), ...(data.drives || [])];
+    if (items.length === 0) {
+      strip.innerHTML = '<span class="scope-roots-label">Quick Grant</span><span class="td-muted mono" style="font-size:11px;">No roots detected.</span>';
+      return;
+    }
+    strip.innerHTML = '<span class="scope-roots-label">Quick Grant</span>' + items.map(it => {
+      const cls = it.granted ? 'scope-chip is-granted' : 'scope-chip';
+      const title = it.granted ? `Already granted: ${it.path}` : `Grant ${it.path}`;
+      const action = it.granted ? 'remove' : 'add';
+      return `<button type="button" class="${cls}" data-quick-scope="${esc(it.path)}" data-quick-action="${action}" title="${esc(title)}">${esc(it.label)}${it.granted ? ' ✓' : ''}</button>`;
+    }).join('');
+  } catch (err) {
+    strip.innerHTML = `<span class="scope-roots-label">Quick Grant</span><span class="td-muted mono" style="font-size:11px;">Unavailable (${esc(err.message)})</span>`;
+  }
+}
+
+document.getElementById('hero-fs-btn').addEventListener('click', () => {
+  setTab('scopes');
+  document.getElementById('tab-scopes').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+});
+
+document.getElementById('scope-add-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const input = document.getElementById('scope-input');
+  const val = (input.value || '').trim();
+  if (!val) return;
+  await postScopeAction({ action: 'add', path: val }, 'Granted access scope.');
+  input.value = '';
+});
+
+document.getElementById('btn-scopes-clear').addEventListener('click', async () => {
+  if (!window.confirm('Clear all granted scopes and restore full local machine access?')) return;
+  await postScopeAction({ action: 'clear' }, 'Cleared all scopes — whole machine granted.');
+});
+
+document.getElementById('btn-browse-folder').addEventListener('click', async (e) => {
+  const btn = e.currentTarget;
+  if (btn.disabled) return;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Waiting for picker…';
+  try {
+    const r = await fetch('/api/local/fs/pick', { method: 'POST' });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || data.ok === false) {
+      throw new Error(data.error || ('HTTP ' + r.status));
+    }
+    if (!data.cancelled && data.path) {
+      await postScopeAction({ action: 'add', path: data.path }, 'Granted access scope.');
+    }
+  } catch (err) {
+    showToast('Folder picker failed: ' + err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
+document.addEventListener('click', async (e) => {
+  const rmBtn = e.target.closest('[data-remove-scope]');
+  if (rmBtn) {
+    await postScopeAction({ action: 'remove', path: rmBtn.dataset.removeScope }, 'Removed access scope.');
+    return;
+  }
+  const quickBtn = e.target.closest('[data-quick-scope]');
+  if (quickBtn) {
+    const act = quickBtn.dataset.quickAction || 'add';
+    await postScopeAction(
+      { action: act, path: quickBtn.dataset.quickScope },
+      act === 'remove' ? 'Removed access scope.' : 'Granted access scope.'
+    );
+  }
+});
 
 document.addEventListener('keydown', (e) => {
   if (logsModal.classList.contains('open')) {

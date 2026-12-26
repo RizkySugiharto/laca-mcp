@@ -77,6 +77,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/local/rotate-pin", post(ui::api_rotate_pin))
         .route("/api/local/revoke-all", post(ui::api_revoke_all))
+        .route("/api/local/scopes", post(ui::api_manage_scopes))
+        .route("/api/local/fs/roots", get(ui::api_fs_roots))
+        .route("/api/local/fs/pick", post(ui::api_fs_pick))
         .layer(cors)
         .with_state(state)
 }

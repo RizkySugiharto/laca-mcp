@@ -349,7 +349,12 @@ async fn run_single_command(
             state.set_session_cwd(session_id, resolved.clone());
             resolved
         }
-        _ => current_cwd,
+        _ => {
+            state
+                .guard
+                .read()
+                .resolve_path(&current_cwd.to_string_lossy(), &current_cwd, AccessMode::Read)?
+        }
     };
 
     let shell_cfg = state.config.read().shell.clone();
@@ -432,8 +437,13 @@ async fn run_single_command(
                 if cand.is_dir() {
                     let canon = dunce::canonicalize(&cand).unwrap_or(cand);
                     if canon != exec_cwd {
-                        state.set_session_cwd(session_id, canon.clone());
-                        updated_cwd_note = format!(" cwd={}", canon.display());
+                        if state.guard.read().is_path_allowed(&canon) {
+                            state.set_session_cwd(session_id, canon.clone());
+                            updated_cwd_note = format!(" cwd={}", canon.display());
+                        } else {
+                            updated_cwd_note =
+                                " [cd outside granted scopes ignored]".to_string();
+                        }
                     }
                 }
             }

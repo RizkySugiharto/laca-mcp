@@ -1415,4 +1415,207 @@ async fn chatgpt_web_oauth_dcr_rfc9207_iss_and_extra_redirect_allowlist() {
     let claude_token = claude_tok["access_token"].as_str().unwrap();
     let claude_ping = mcp_call(&client, &base, claude_token, "claude-s1", "ping", json!({})).await;
     assert_eq!(claude_ping["result"], json!({}));
+
+    // 10. DCR + authorize (RFC 9207 iss) + token exchange for Grok Web callback (trailing slash exact match)
+    let grok_redir = "https://grok.com/connectors-oauth-exchange-code/";
+    let grok_dcr = client
+        .post(format!("{base}/oauth/register"))
+        .json(&json!({
+            "client_name": "Grok",
+            "redirect_uris": [grok_redir, "https://grok.com/connectors-oauth-exchange-code"],
+            "token_endpoint_auth_method": "none"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(grok_dcr.status(), reqwest::StatusCode::CREATED);
+    let grok_json: Value = grok_dcr.json().await.unwrap();
+    let grok_id = grok_json["client_id"].as_str().unwrap().to_string();
+
+    let bad_grok_dcr = client
+        .post(format!("{base}/oauth/register"))
+        .json(&json!({
+            "client_name": "Grok Evil",
+            "redirect_uris": ["https://grok.com/connectors-oauth-exchange-code/extra"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_grok_dcr.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let grok_auth = client
+        .post(format!("{base}/oauth/authorize"))
+        .form(&[
+            ("action", "approve"),
+            ("pin", &pin),
+            ("client_id", &grok_id),
+            ("redirect_uri", grok_redir),
+            ("state", "st-grok"),
+            ("scope", "mcp"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(grok_auth.status(), reqwest::StatusCode::SEE_OTHER);
+    let grok_loc = url::Url::parse(
+        grok_auth
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let grok_q: std::collections::HashMap<_, _> = grok_loc.query_pairs().into_owned().collect();
+    assert_eq!(grok_q.get("state").map(String::as_str), Some("st-grok"));
+    assert_eq!(
+        grok_q.get("iss").map(String::as_str),
+        Some("https://demo-node.example.ts.net")
+    );
+    let grok_code = grok_q.get("code").unwrap().clone();
+
+    let grok_tok: Value = client
+        .post(format!("{base}/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &grok_code),
+            ("redirect_uri", grok_redir),
+            ("client_id", &grok_id),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let grok_token = grok_tok["access_token"].as_str().unwrap();
+    let grok_ping = mcp_call(&client, &base, grok_token, "grok-s1", "ping", json!({})).await;
+    assert_eq!(grok_ping["result"], json!({}));
+}
+
+#[tokio::test]
+async fn access_scopes_loopback_api_and_live_enforcement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let allowed_dir = tmp.path().join("allowed_repo");
+    let outside_dir = tmp.path().join("outside_repo");
+    std::fs::create_dir_all(&allowed_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(allowed_dir.join("ok.txt"), "inside-ok").unwrap();
+    std::fs::write(outside_dir.join("secret.txt"), "outside-secret").unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.skills.auto_discover_global = false;
+    cfg.skills.auto_discover_project = false;
+    cfg.downstream_mcp.auto_import_local_configs = false;
+
+    let (base, state) = spawn_test_server(cfg, &data_dir, &outside_dir).await;
+    let client = reqwest::Client::new();
+    let token = state.oauth.mint_local_token("scopes-test").unwrap();
+
+    // 1. Tunnel forwarding headers must get 403 on all new loopback scope/fs endpoints
+    for (method, path) in [
+        ("POST", "/api/local/scopes"),
+        ("GET", "/api/local/fs/roots"),
+        ("POST", "/api/local/fs/pick"),
+    ] {
+        let req = if method == "POST" {
+            client
+                .post(format!("{base}{path}"))
+                .header("x-forwarded-for", "8.8.8.8")
+                .json(&json!({ "action": "clear" }))
+        } else {
+            client
+                .get(format!("{base}{path}"))
+                .header("x-forwarded-for", "8.8.8.8")
+        };
+        assert_eq!(req.send().await.unwrap().status(), reqwest::StatusCode::FORBIDDEN);
+    }
+
+    // 2. Empty allowed_paths => full access (outside_dir readable)
+    let read_before = mcp_call(
+        &client,
+        &base,
+        &token,
+        "scope-s1",
+        "tools/call",
+        json!({
+            "name": "Read",
+            "arguments": { "file_path": outside_dir.join("secret.txt").display().to_string() }
+        }),
+    )
+    .await;
+    assert_eq!(read_before["result"]["isError"], json!(false));
+
+    // 3. Grant allowed_dir via loopback API
+    let add_resp = client
+        .post(format!("{base}/api/local/scopes"))
+        .json(&json!({
+            "action": "add",
+            "path": allowed_dir.display().to_string()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_resp.status(), reqwest::StatusCode::OK);
+    let add_json: Value = add_resp.json().await.unwrap();
+    assert_eq!(add_json["filesystem_access"], "restricted");
+
+    // 4. Read inside allowed_dir succeeds; Read outside fails immediately
+    let read_inside = mcp_call(
+        &client,
+        &base,
+        &token,
+        "scope-s1",
+        "tools/call",
+        json!({
+            "name": "Read",
+            "arguments": { "file_path": allowed_dir.join("ok.txt").display().to_string() }
+        }),
+    )
+    .await;
+    assert_eq!(read_inside["result"]["isError"], json!(false));
+
+    let read_outside = mcp_call(
+        &client,
+        &base,
+        &token,
+        "scope-s1",
+        "tools/call",
+        json!({
+            "name": "Read",
+            "arguments": { "file_path": outside_dir.join("secret.txt").display().to_string() }
+        }),
+    )
+    .await;
+    assert_eq!(read_outside["result"]["isError"], json!(true));
+
+    // 5. Loopback FS roots endpoint works locally
+    let roots_resp = client.get(format!("{base}/api/local/fs/roots")).send().await.unwrap();
+    assert_eq!(roots_resp.status(), reqwest::StatusCode::OK);
+
+    // 6. Clear scopes restores full access
+    let clear_resp = client
+        .post(format!("{base}/api/local/scopes"))
+        .json(&json!({ "action": "clear" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_resp.status(), reqwest::StatusCode::OK);
+    let read_after = mcp_call(
+        &client,
+        &base,
+        &token,
+        "scope-s1",
+        "tools/call",
+        json!({
+            "name": "Read",
+            "arguments": { "file_path": outside_dir.join("secret.txt").display().to_string() }
+        }),
+    )
+    .await;
+    assert_eq!(read_after["result"]["isError"], json!(false));
 }

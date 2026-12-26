@@ -14,6 +14,22 @@ pub struct AppConfig {
     pub rag: RagConfig,
     pub shell: ShellConfig,
     pub downstream_mcp: DownstreamMcpConfig,
+    pub update: UpdateConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Non-blocking passive update check against GitHub Releases on `laca start` (24h cache TTL)
+    pub check_on_startup: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            check_on_startup: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +57,8 @@ pub struct SecurityConfig {
     pub require_read_before_edit: bool,
     /// Optional extra OAuth 2.1 redirect URIs or prefixes (exact HTTPS URLs, HTTPS path prefixes ending with `/`, or loopback port prefixes).
     pub extra_oauth_redirect_prefixes: Vec<String>,
+    /// Optional granted directories/drives. Empty list means whole machine is granted (except internal OAuth secrets & raw devices).
+    pub allowed_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +188,7 @@ impl Default for AppConfig {
             rag: RagConfig::default(),
             shell: ShellConfig::default(),
             downstream_mcp: DownstreamMcpConfig::default(),
+            update: UpdateConfig::default(),
         }
     }
 }
@@ -193,6 +212,7 @@ impl Default for SecurityConfig {
             block_destructive_shell: true,
             require_read_before_edit: true,
             extra_oauth_redirect_prefixes: Vec::new(),
+            allowed_paths: Vec::new(),
         }
     }
 }

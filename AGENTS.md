@@ -8,7 +8,7 @@ Read [CONTEXT.md](CONTEXT.md) for domain vocabulary and invariants, [DESIGN.md](
 ## Project Overview
 
 - **Binary & crate**: `local-agentic-coding-assistant-mcp` (Rust 2024 edition), binary `laca`, thin npm wrapper `npm/` (`laca-mcp`).
-- **Purpose**: Single-binary Rust MCP server bridging **Gemini Web** (`gemini.google.com`), **ChatGPT Web** (`chatgpt.com`), and **Claude Web** (`claude.ai`) over Streamable HTTP + embedded OAuth 2.1 + automated Tailscale Funnel (or Cloudflared HTTP/2 fallback), and local MCP clients over `stdio`.
+- **Purpose**: Single-binary Rust MCP server bridging **Gemini Web** (`gemini.google.com`), **ChatGPT Web** (`chatgpt.com`), **Claude Web** (`claude.ai`), and **Grok Web** (`grok.com`) over Streamable HTTP + embedded OAuth 2.1 + automated Tailscale Funnel (or Cloudflared HTTP/2 fallback), and local MCP clients over `stdio`.
 - **License**: `PolyForm-Noncommercial-1.0.0` (personal, educational, research, and community use only; commercial use is prohibited without permission from Rizky Sugiharto). Do not change license headers or revert `Cargo.toml` / `npm/package.json` back to MIT.
 
 ---
@@ -35,7 +35,7 @@ Every change must preserve these invariants (canonical list in [CONTEXT.md](CONT
 6. **OAuth wire compatibility**: All `/.well-known/*` OAuth endpoints return HTTP `200`, `GET /mcp` returns `405 Method Not Allowed`, and `grant_type=refresh_token` returns the same non-rotating `refresh_token`.
 7. **Clean stdio stdout**: `tracing` writes exclusively to `stderr` so `laca stdio` never corrupts JSON-RPC frames on `stdout`.
 8. **No recursive subagent spawning**: `Agent` loops dispatch only to leaf tools (and `Batch::execute_scoped` with no path to `Agent`).
-9. **Redacted terminal output**: Never print MCP URLs, dashboard URLs, 6-digit Approval PINs, OAuth client secrets, tunnel login/Funnel URLs, or local filesystem paths in CLI stdout/stderr (`src/main.rs`, `src/tunnel/`). Keep secrets behind the loopback dashboard eye-toggle and browser auto-open.
+9. **Redacted secret output**: Never print Public MCP / tunnel URLs (`*.ts.net`, `*.trycloudflare.com`, `public_base_url`), 6-digit Approval PINs, Static OAuth client secrets, or OAuth bearer/refresh tokens in CLI stdout/stderr or unrevealed dashboard logs (`src/main.rs`, `src/tunnel/`, `src/ui/mod.rs`). Keep those secrets behind the loopback dashboard eye-toggle. Local dashboard/MCP URLs (`127.0.0.1`), local filesystem paths/CWD, Static OAuth Client ID, and Tailscale sign-in/Funnel enable URLs (`login.tailscale.com`) may be displayed openly.
 
 ---
 
@@ -43,7 +43,7 @@ Every change must preserve these invariants (canonical list in [CONTEXT.md](CONT
 
 | Path | Responsibility | Scoped Guide |
 | :--- | :--- | :--- |
-| `src/main.rs`, `src/config.rs`, `src/autostart.rs` | CLI parsing, 3-step arrow-key `laca setup`, TOML config, OS autostart | Root `AGENTS.md` |
+| `src/main.rs`, `src/config.rs`, `src/autostart.rs`, `src/update.rs`, `src/uninstall.rs` | CLI parsing, 3-step arrow-key `laca setup`, TOML config, OS autostart, `laca update` self-updater, `laca uninstall` | Root `AGENTS.md` |
 | `src/mcp/` | Streamable HTTP, stdio loop, instructions builder, `DownstreamMcpHub` | [docs/protocols-oauth-mcp.md](docs/protocols-oauth-mcp.md) |
 | `src/oauth.rs` | OAuth 2.1 + PKCE (`S256`) + RFC 7591 DCR + PIN consent + persistence | [docs/protocols-oauth-mcp.md](docs/protocols-oauth-mcp.md) |
 | `src/tunnel/` | Tailscale Funnel state machine + sleep/wake watchdog + Cloudflared HTTP/2 | [docs/tunneling.md](docs/tunneling.md) |
