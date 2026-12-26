@@ -207,6 +207,12 @@ async fn main() -> Result<()> {
                 println!("Last Public MCP:    [hidden]");
             }
             println!("Tunnel provider:    {}", cfg.tunnel.provider);
+            if cfg.tunnel.provider.eq_ignore_ascii_case("tailscale") {
+                println!(
+                    "Tailscale mode:     {}",
+                    cfg.tunnel.normalized_tailscale_install_mode()
+                );
+            }
             println!(
                 "Gemini Confirm:     {}",
                 if cfg.security.trust_annotations {
@@ -332,6 +338,31 @@ async fn run_setup_wizard(
             return Ok(());
         };
         cfg.tunnel.provider = tunnel_values[tunnel_idx].to_string();
+
+        // Install/verify Tailscale immediately in the foreground when selected interactively
+        // (login and Funnel activation still wait until server start).
+        if cfg.tunnel.provider == "tailscale" {
+            println!(
+                "\n  {} Preparing Tailscale automatically (package-manager-first)...",
+                style("•").cyan().bold()
+            );
+            if let Err(err) =
+                laca::tunnel::tailscale::prepare_tailscale_for_setup(&data_dir, &cfg).await
+            {
+                let safe_err = redact_sensitive_text(&format!("{err:#}"));
+                println!(
+                    "  {} Tailscale setup warning: {}",
+                    style("!").yellow().bold(),
+                    safe_err
+                );
+                println!(
+                    "  {} Continuing setup. Retry on `laca start` or switch to `cloudflared`.\n",
+                    style("•").dim()
+                );
+            } else {
+                println!();
+            }
+        }
 
         // 2. Relax Gemini Web confirmation popups selection
         let confirm_options = [

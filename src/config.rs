@@ -52,6 +52,9 @@ pub struct TunnelConfig {
     pub tailscale_hostname: String,
     /// Prefer existing system Tailscale daemon if running & online
     pub reuse_system_tailscale: bool,
+    /// Tailscale installation mode: "auto" (package-manager-first + userspace fallback),
+    /// "cli" (package-manager-only), or "userspace" (app-scoped rootless download only)
+    pub tailscale_install_mode: String,
     /// Optional Cloudflare named tunnel token (if omitted, uses Quick Tunnel)
     pub cloudflared_token: Option<String>,
     /// Enable background watchdog to re-establish tunnel after sleep/network changes
@@ -200,6 +203,7 @@ impl Default for TunnelConfig {
             provider: "tailscale".to_string(),
             tailscale_hostname: "laca-mcp".to_string(),
             reuse_system_tailscale: true,
+            tailscale_install_mode: "auto".to_string(),
             cloudflared_token: None,
             watchdog_enabled: true,
         }
@@ -346,5 +350,42 @@ impl AppConfig {
         } else {
             Some(raw.to_string())
         }
+    }
+}
+
+impl TunnelConfig {
+    /// Normalized Tailscale install mode: `"auto"`, `"cli"`, or `"userspace"`.
+    pub fn normalized_tailscale_install_mode(&self) -> &'static str {
+        normalize_tailscale_install_mode(&self.tailscale_install_mode)
+    }
+}
+
+pub fn normalize_tailscale_install_mode(raw: &str) -> &'static str {
+    match raw.trim().to_lowercase().as_str() {
+        "cli" | "package" | "pkg" | "system" => "cli",
+        "userspace" | "rootless" | "portable" => "userspace",
+        _ => "auto",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tunnel_config_defaults_to_auto_tailscale_install_mode() {
+        let cfg = TunnelConfig::default();
+        assert_eq!(cfg.tailscale_install_mode, "auto");
+        assert_eq!(cfg.normalized_tailscale_install_mode(), "auto");
+    }
+
+    #[test]
+    fn normalize_tailscale_install_mode_handles_aliases_and_unknowns() {
+        assert_eq!(normalize_tailscale_install_mode("CLI"), "cli");
+        assert_eq!(normalize_tailscale_install_mode(" package "), "cli");
+        assert_eq!(normalize_tailscale_install_mode("userspace"), "userspace");
+        assert_eq!(normalize_tailscale_install_mode("rootless"), "userspace");
+        assert_eq!(normalize_tailscale_install_mode("auto"), "auto");
+        assert_eq!(normalize_tailscale_install_mode("unexpected"), "auto");
     }
 }

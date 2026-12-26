@@ -58,7 +58,7 @@ laca setup
 The wizard uses **arrow keys (`↑` / `↓`) + `Enter`** (or `Esc` to cancel) and asks **only three questions** — no workspace path configuration is required because `laca` can access any directory on your machine:
 
 1. **Select tunnel provider**
-   - `Tailscale Funnel` *(Recommended)* — stable `*.ts.net` HTTPS URL, auto-downloads rootless Tailscale if not installed.
+   - `Tailscale Funnel` *(Recommended)* — stable `*.ts.net` HTTPS URL, auto-installs Tailscale via your OS package manager (`winget`/`choco`/`scoop`, `brew`, or official Linux installer) with rootless fallback if needed.
    - `Cloudflare Tunnel` — ephemeral `*.trycloudflare.com` URL, zero account needed.
    - `None` — local-only HTTP on `127.0.0.1:3789` (for local testing or reverse proxies).
 2. **Relax Gemini Web confirmation popups?**
@@ -78,13 +78,17 @@ The wizard uses **arrow keys (`↑` / `↓`) + `Enter`** (or `Esc` to cancel) an
 
 ## 3. Complete First-Time Tailscale Sign-In (If Selected)
 
-When `Tailscale Funnel` starts for the first time:
+When `Tailscale Funnel` is selected during interactive `laca setup`, `laca` prepares Tailscale immediately in the foreground (even if you pick **No** to start later; login and Funnel wait until `laca start`). When `laca start` runs:
 
-1. If system Tailscale is already installed and online, `laca` reuses it automatically.
-2. Otherwise, `laca` downloads the official Tailscale binaries into `<data_dir>/bin/tailscale` (using rootless `msiexec /a` unpack on Windows — no admin/UAC prompt required) and spawns userspace `tailscaled`.
-3. Once started, open the local loopback dashboard at `http://127.0.0.1:3789/` (CLI output intentionally redacts tunnel URLs, login URLs, and Approval PINs). Sign in to Tailscale in your browser if prompted.
-4. If Funnel is not yet enabled on your tailnet, `laca` opens the Tailscale admin URL in your browser for a one-click enable.
-5. Once online, reveal or copy your `https://<your-node>.ts.net/mcp` URL and 6-digit Approval PIN from `http://127.0.0.1:3789/` (masked behind eye-toggle buttons by default), then paste the URL into **https://gemini.google.com/devmode** and approve with your PIN.
+1. If system Tailscale is already installed, `laca` starts its service if stopped and reuses it automatically (preserving your existing machine hostname and any existing Funnel services).
+2. Otherwise, when `tunnel.tailscale_install_mode = "auto"` (default), `laca` installs Tailscale via your OS package manager first:
+   - **Windows**: `winget` (`Tailscale.Tailscale`), then `choco`, then `scoop`.
+   - **macOS**: `brew install --cask tailscale`, falling back to `brew install tailscale`.
+   - **Linux**: official `tailscale.com/install.sh`. Run `sudo laca setup` or `sudo laca start` if you want non-interactive system installation without password prompts.
+3. If the package manager is missing, fails, or UAC/`sudo` is unavailable, `laca` automatically falls back to rootless userspace binaries in `<data_dir>/bin/tailscale` (`msiexec /a` unpack on Windows, official tarball on Linux).
+4. Once started, open the local loopback dashboard at `http://127.0.0.1:3789/` (CLI output intentionally redacts tunnel URLs, login URLs, and Approval PINs). Sign in to Tailscale in your browser if prompted.
+5. If Funnel is not yet enabled on your tailnet, `laca` opens the Tailscale admin URL in your browser for a one-click enable.
+6. Once online, reveal or copy your `https://<your-node>.ts.net/mcp` URL and 6-digit Approval PIN from `http://127.0.0.1:3789/` (masked behind eye-toggle buttons by default), then paste the URL into **https://gemini.google.com/devmode** and approve with your PIN.
 
 ---
 

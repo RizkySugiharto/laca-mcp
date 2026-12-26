@@ -1,6 +1,6 @@
 # ADR-0003: Automated Tailscale Funnel, Cloudflared Fallback, and Loopback-Only Control Plane
 
-- **Status**: Accepted
+- **Status**: Accepted *(bootstrap order refined by [ADR-0013](ADR-0013-package-manager-first-tailscale-bootstrap.md))*
 - **Date**: 2026-12-21
 - **Context**: Google's cloud backend calls custom MCP servers over public HTTPS (`localhost` fails with `case 1005`), yet asking users to manually install Tailscale, configure reverse proxies, or request OS admin privileges creates severe setup friction. Exposing the server over a local tunnel daemon also introduces a subtle risk: tunneled traffic arrives from `127.0.0.1`.
 

@@ -19,7 +19,7 @@ Files stored under `<data_dir>`:
 | `oauth_state.json` | 6-digit Setup PIN, registered OAuth 2.1 clients, active tokens (`0600` on Unix; **blocked by `PathGuard`**) |
 | `spillovers/` | Content-addressed oversized tool outputs (`<snip_id>.txt`), `_index.json`, and working-memory `_notes.json` |
 | `cache/repomap/` | Per-root Tree-sitter AST tag caches (`<sha256-16>.json`) keyed by file `mtime` + byte size |
-| `bin/tailscale/` | Auto-downloaded rootless Tailscale binaries (when system Tailscale is not reused) |
+| `bin/tailscale/` | Fallback rootless Tailscale binaries (when OS package-manager install is unavailable or `tailscale_install_mode = "userspace"`) |
 | `bin/cloudflared(.exe)` | Auto-downloaded `cloudflared` binary (when using Cloudflare Tunnel) |
 | `tailscale/` | Userspace `tailscaled.state` and Unix control socket (`tailscaled.sock`) |
 | `tmp/` | Ephemeral per-command CWD capture files (auto-deleted after each foreground `Bash` call) |
@@ -116,6 +116,8 @@ extra_oauth_redirect_prefixes = []
 provider = "tailscale"
 tailscale_hostname = "laca-mcp"
 reuse_system_tailscale = true
+# "auto" (package-manager-first + userspace fallback) | "cli" (package-manager-only) | "userspace" (rootless download only)
+tailscale_install_mode = "auto"
 # Optional Cloudflare Named Tunnel token (omit for zero-account Quick Tunnel)
 # cloudflared_token = "..."
 watchdog_enabled = true
