@@ -1,17 +1,22 @@
 use crate::config::{AppConfig, normalize_tailscale_install_mode};
 use crate::state::AppState;
-use crate::tunnel::update_tunnel_status;
+use crate::tunnel::{redact_public_secrets, update_tunnel_status};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::mpsc;
 
 const INSTALL_CMD_TIMEOUT: Duration = Duration::from_secs(180);
+const STATUS_CMD_TIMEOUT: Duration = Duration::from_secs(4);
+const TAILSCALE_CMD_TIMEOUT: Duration = Duration::from_secs(15);
+const LOGIN_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+const FUNNEL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 struct TailscaleBins {
@@ -129,72 +134,32 @@ pub async fn start_tailscale_funnel(state: Arc<AppState>, open_browser: bool) ->
         ensure_userspace_daemon(&state, &bins).await?;
     }
 
-    // Step 1: Ensure logged into Tailscale
-    let mut status = query_status_json(&bins).await.unwrap_or(Value::Null);
-    if !is_tailscale_running(&status) {
-        update_tunnel_status(&state, |s| {
-            s.state = "needs_login".into();
-            s.detail = Some("Starting Tailscale authentication...".into());
-        });
+    // Step 1: Ensure logged into Tailscale (streaming `tailscale up` + live status polling)
+    ensure_tailscale_authenticated(
+        &state,
+        &bins,
+        &cfg.tunnel.tailscale_hostname,
+        open_browser,
+    )
+    .await?;
 
-        let auth_url = initiate_tailscale_login(&bins, &cfg.tunnel.tailscale_hostname).await?;
-        if let Some(ref url) = auth_url {
-            update_tunnel_status(&state, |s| {
-                s.state = "needs_login".into();
-                s.auth_url = Some(url.clone());
-                s.detail = Some("Sign in to Tailscale in your browser.".into());
-            });
-            println!("\n[Tailscale] Sign in required (URL hidden; opened in browser or available in loopback dashboard).\n");
-            if open_browser {
-                let _ = open::that(url);
-            }
-        }
-
-        // Poll up to 3 minutes for user to finish browser login
-        let mut logged_in = false;
-        for _ in 0..60 {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            status = query_status_json(&bins).await.unwrap_or(Value::Null);
-            if is_tailscale_running(&status) {
-                logged_in = true;
-                break;
-            }
-            if auth_url.is_none()
-                && let Some(u) = status
-                    .get("AuthURL")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-            {
-                let u_owned = u.to_string();
-                update_tunnel_status(&state, |s| {
-                    s.auth_url = Some(u_owned.clone());
-                    s.detail = Some("Sign in to Tailscale in your browser.".into());
-                });
-                println!("\n[Tailscale] Sign in URL hidden (opened in browser or available in loopback dashboard).\n");
-                if open_browser {
-                    let _ = open::that(&u_owned);
-                }
-            }
-        }
-        if !logged_in {
-            update_tunnel_status(&state, |s| {
-                s.state = "needs_login".into();
-                s.detail = Some("Waiting for Tailscale sign-in to complete.".into());
-            });
-            return Ok(());
-        }
-    }
-
-    // Step 2: Enable Tailscale Funnel on local port
+    // Step 2: Enable Tailscale Funnel on local port (streaming output so enable URL is detected immediately)
     enable_funnel_with_retry(&state, &bins, local_port, open_browser).await?;
 
-    // Step 3: Read DNSName -> https://<dns>
-    let fresh_status = query_status_json(&bins).await?;
-    let dns_name = fresh_status
-        .pointer("/Self/DNSName")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim_end_matches('.').to_string())
-        .context("Tailscale is online but Self.DNSName is empty; enable MagicDNS in Tailscale Admin")?;
+    // Step 3: Read DNSName -> https://<dns> (retry briefly if freshly authenticated)
+    let mut dns_name = None;
+    for _ in 0..5 {
+        if let Ok(fresh_status) = query_status_json(&bins).await
+            && let Some(name) = extract_dns_name(&fresh_status)
+        {
+            dns_name = Some(name);
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let dns_name = dns_name.context(
+        "Tailscale is online but Self.DNSName is empty; enable MagicDNS in Tailscale Admin",
+    )?;
 
     let public_url = format!("https://{dns_name}");
     update_tunnel_status(&state, |s| {
@@ -266,10 +231,15 @@ async fn ensure_tailscale_binaries(
     reuse_system: bool,
     install_mode: &str,
 ) -> Result<TailscaleBins> {
-    // 1. Reuse existing system Tailscale installation when allowed
-    if reuse_system && let Some(sys_ts) = find_system_tailscale() {
+    // 1. Reuse existing system Tailscale installation when allowed.
+    // Never re-run package managers or silently download a separate userspace daemon
+    // when system Tailscale is already installed (avoids redundant downloads and split-brain logins).
+    if reuse_system && install_mode != "userspace" && let Some(sys_ts) = find_system_tailscale() {
         if is_system_daemon_ready(&sys_ts).await {
-            reporter.log("INFO", "Reusing system Tailscale installation");
+            reporter.log(
+                "INFO",
+                format!("Reusing system Tailscale installation ({})", sys_ts.display()),
+            );
             return Ok(TailscaleBins {
                 tailscale: sys_ts,
                 tailscaled: None,
@@ -279,7 +249,10 @@ async fn ensure_tailscale_binaries(
         }
         reporter.status("bootstrapping", "Starting existing Tailscale service...");
         if try_start_system_daemon(reporter, &sys_ts).await {
-            reporter.log("INFO", "Started and reusing system Tailscale service");
+            reporter.log(
+                "INFO",
+                format!("Started and reusing system Tailscale service ({})", sys_ts.display()),
+            );
             return Ok(TailscaleBins {
                 tailscale: sys_ts,
                 tailscaled: None,
@@ -287,9 +260,9 @@ async fn ensure_tailscale_binaries(
                 socket_arg: None,
             });
         }
-        reporter.log(
-            "WARN",
-            "Found system Tailscale CLI, but the system service did not respond yet",
+        bail!(
+            "Found installed system Tailscale at {}, but its daemon is not responding. Open the Tailscale app (or start the Tailscale service) and retry, or set `tunnel.tailscale_install_mode = \"userspace\"` in config.toml.",
+            sys_ts.display()
         );
     }
 
@@ -660,13 +633,19 @@ async fn run_installer_command(
 }
 
 async fn is_system_daemon_ready(sys_ts: &Path) -> bool {
-    let probe = Command::new(sys_ts)
-        .args(["status", "--json"])
-        .output()
-        .await;
+    let mut cmd = Command::new(sys_ts);
+    cmd.args(["status", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let probe = tokio::time::timeout(STATUS_CMD_TIMEOUT, cmd.output()).await;
     matches!(
         probe,
-        Ok(out)
+        Ok(Ok(out))
             if out.status.success()
                 || String::from_utf8_lossy(&out.stdout).contains("BackendState")
     )
@@ -677,7 +656,22 @@ async fn try_start_system_daemon(reporter: &InstallReporter<'_>, sys_ts: &Path) 
         return true;
     }
 
+    let mut launched_any = false;
     if cfg!(windows) {
+        // Launch the Tailscale desktop/tray app if present (works without admin UAC).
+        if let Some(ipn) = sys_ts.parent().map(|p| p.join("tailscale-ipn.exe"))
+            && ipn.is_file()
+        {
+            let mut gui = Command::new(&ipn);
+            gui.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            gui.creation_flags(0x0800_0000);
+            if gui.spawn().is_ok() {
+                launched_any = true;
+            }
+        }
         let mut cmd = Command::new("sc");
         cmd.args(["start", "Tailscale"])
             .stdin(Stdio::null())
@@ -685,45 +679,62 @@ async fn try_start_system_daemon(reporter: &InstallReporter<'_>, sys_ts: &Path) 
             .stderr(Stdio::null());
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
-        let _ = cmd.status().await;
+        if let Ok(Ok(st)) = tokio::time::timeout(STATUS_CMD_TIMEOUT, cmd.status()).await
+            && st.success()
+        {
+            launched_any = true;
+        }
     } else if cfg!(target_os = "macos") {
         let ts_str = sys_ts.to_string_lossy();
         if ts_str.contains("Tailscale.app") {
-            let _ = Command::new("open")
+            let ok = Command::new("open")
                 .args(["-a", "Tailscale"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
-                .await;
+                .await
+                .is_ok_and(|s| s.success());
+            launched_any |= ok;
         } else if let Some(brew) = find_cli_tool("brew") {
-            let _ = Command::new(brew)
+            let ok = Command::new(brew)
                 .args(["services", "start", "tailscale"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
-                .await;
+                .await
+                .is_ok_and(|s| s.success());
+            launched_any |= ok;
         }
     } else if cfg!(target_os = "linux") {
         let is_root = is_unix_root().await;
         let can_sudo = !is_root && (has_passwordless_sudo().await || reporter.interactive);
         if is_root {
-            let _ = Command::new("systemctl")
+            let ok = Command::new("systemctl")
                 .args(["start", "tailscaled"])
                 .status()
-                .await;
+                .await
+                .is_ok_and(|s| s.success());
+            launched_any |= ok;
         } else if can_sudo {
             let mut cmd = Command::new("sudo");
             if !reporter.interactive {
                 cmd.arg("-n");
             }
-            let _ = cmd.args(["systemctl", "start", "tailscaled"]).status().await;
+            let ok = cmd
+                .args(["systemctl", "start", "tailscaled"])
+                .status()
+                .await
+                .is_ok_and(|s| s.success());
+            launched_any |= ok;
         }
     }
 
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+    // Poll fast (500ms increments up to 6s) when we started something, or 2s max if nothing launched.
+    let max_polls = if launched_any { 12 } else { 4 };
+    for _ in 0..max_polls {
+        tokio::time::sleep(Duration::from_millis(500)).await;
         if is_system_daemon_ready(sys_ts).await {
             return true;
         }
@@ -1026,14 +1037,31 @@ async fn ensure_userspace_daemon(state: &AppState, bins: &TailscaleBins) -> Resu
 }
 
 async fn run_tailscale_cmd(bins: &TailscaleBins, args: &[&str]) -> Result<(bool, String, String)> {
+    run_tailscale_cmd_timeout(bins, args, TAILSCALE_CMD_TIMEOUT).await
+}
+
+async fn run_tailscale_cmd_timeout(
+    bins: &TailscaleBins,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(bool, String, String)> {
     let mut cmd = Command::new(&bins.tailscale);
     if !bins.using_system_daemon
         && let Some(ref sock) = bins.socket_arg
     {
         cmd.arg(format!("--socket={sock}"));
     }
-    cmd.args(args);
-    let out = cmd.output().await?;
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("tailscale {} timed out after {}s", args.join(" "), timeout.as_secs()))??;
     Ok((
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -1042,21 +1070,33 @@ async fn run_tailscale_cmd(bins: &TailscaleBins, args: &[&str]) -> Result<(bool,
 }
 
 async fn query_status_json(bins: &TailscaleBins) -> Result<Value> {
-    let (_ok, stdout, stderr) = run_tailscale_cmd(bins, &["status", "--json"]).await?;
+    let (_ok, stdout, stderr) =
+        run_tailscale_cmd_timeout(bins, &["status", "--json"], STATUS_CMD_TIMEOUT).await?;
     serde_json::from_str::<Value>(&stdout)
         .with_context(|| format!("tailscale status --json failed: {stderr}"))
 }
 
-fn is_tailscale_running(status: &Value) -> bool {
+fn extract_dns_name(status: &Value) -> Option<String> {
+    status
+        .pointer("/Self/DNSName")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_end_matches('.').to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn is_tailscale_authenticated(status: &Value) -> bool {
     let state = status
         .get("BackendState")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    if state != "Running" {
+        return false;
+    }
     let online = status
         .pointer("/Self/Online")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    state == "Running" && online
+    online || extract_dns_name(status).is_some()
 }
 
 fn build_login_args(hostname: &str, using_system_daemon: bool) -> Vec<String> {
@@ -1065,7 +1105,6 @@ fn build_login_args(hostname: &str, using_system_daemon: bool) -> Vec<String> {
     if !using_system_daemon && !hostname.trim().is_empty() {
         args.push(format!("--hostname={}", hostname.trim()));
     }
-    args.push("--timeout=5s".to_string());
     args
 }
 
@@ -1074,33 +1113,185 @@ fn should_reset_funnel_before_enable(using_system_daemon: bool) -> bool {
     !using_system_daemon
 }
 
-async fn initiate_tailscale_login(bins: &TailscaleBins, hostname: &str) -> Result<Option<String>> {
-    // Spawn `tailscale up` briefly so it prints or registers an AuthURL in status --json
+fn spawn_streaming_tailscale(
+    bins: &TailscaleBins,
+    args: &[String],
+) -> Result<(tokio::process::Child, mpsc::UnboundedReceiver<String>)> {
     let mut cmd = Command::new(&bins.tailscale);
     if !bins.using_system_daemon
         && let Some(ref sock) = bins.socket_arg
     {
         cmd.arg(format!("--socket={sock}"));
     }
-    cmd.args(build_login_args(hostname, bins.using_system_daemon));
-    let out = cmd.output().await?;
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    if let Some(url) = extract_https_url(&combined) {
-        return Ok(Some(url));
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
     }
-    if let Ok(st) = query_status_json(bins).await
-        && let Some(u) = st
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed spawning tailscale {}", args.join(" ")))?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    if let Some(stdout) = child.stdout.take() {
+        let tx_out = tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx_out.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    Ok((child, rx))
+}
+
+async fn ensure_tailscale_authenticated(
+    state: &AppState,
+    bins: &TailscaleBins,
+    hostname: &str,
+    open_browser: bool,
+) -> Result<()> {
+    let status = query_status_json(bins).await.unwrap_or(Value::Null);
+    if is_tailscale_authenticated(&status) {
+        state.log("INFO", "tunnel", "Tailscale is already signed in and online");
+        return Ok(());
+    }
+
+    let backend_state = status
+        .get("BackendState")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if backend_state == "Stopped" {
+        update_tunnel_status(state, |s| {
+            s.state = "connecting".into();
+            s.detail = Some("Connecting existing Tailscale session...".into());
+        });
+    } else {
+        update_tunnel_status(state, |s| {
+            s.state = "needs_login".into();
+            s.detail = Some("Starting Tailscale authentication...".into());
+        });
+    }
+
+    let mut surfaced_url: Option<String> = None;
+    let mut surface_auth_url = |url: String| {
+        if surfaced_url.as_deref() == Some(url.as_str()) {
+            return;
+        }
+        surfaced_url = Some(url.clone());
+        update_tunnel_status(state, |s| {
+            s.state = "needs_login".into();
+            s.auth_url = Some(url.clone());
+            s.detail = Some(format!("Sign in to Tailscale: {url}"));
+        });
+        println!("\n[Tailscale] Sign in required:\n  {url}\n  (Opened in browser and clickable in loopback dashboard.)\n");
+        if open_browser {
+            let _ = open::that(&url);
+        }
+    };
+
+    if backend_state != "Running"
+        && let Some(u) = status
             .get("AuthURL")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
     {
-        return Ok(Some(u.to_string()));
+        surface_auth_url(u.to_string());
     }
-    Ok(None)
+
+    let login_args = build_login_args(hostname, bins.using_system_daemon);
+    let (mut child, mut line_rx) = spawn_streaming_tailscale(bins, &login_args)?;
+    let mut child_done = false;
+    let deadline = Instant::now() + LOGIN_WAIT_TIMEOUT;
+    let mut poll = tokio::time::interval(Duration::from_millis(1500));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    while Instant::now() < deadline {
+        tokio::select! {
+            maybe_line = line_rx.recv(), if !child_done => {
+                if let Some(line) = maybe_line {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        state.log("INFO", "tunnel", redact_for_terminal(trimmed));
+                        if let Some(url) = extract_https_url(trimmed) {
+                            surface_auth_url(url);
+                        }
+                    }
+                } else {
+                    child_done = true;
+                }
+            }
+            wait_res = child.wait(), if !child_done => {
+                child_done = true;
+                if let Ok(exit) = wait_res {
+                    state.log("INFO", "tunnel", format!("tailscale up exited ({exit})"));
+                }
+                if let Ok(st) = query_status_json(bins).await
+                    && is_tailscale_authenticated(&st)
+                {
+                    update_tunnel_status(state, |s| {
+                        s.auth_url = None;
+                    });
+                    state.log("INFO", "tunnel", "Tailscale signed in and online");
+                    return Ok(());
+                }
+            }
+            _ = poll.tick() => {
+                if let Ok(st) = query_status_json(bins).await {
+                    if is_tailscale_authenticated(&st) {
+                        if !child_done {
+                            let _ = child.kill().await;
+                        }
+                        update_tunnel_status(state, |s| {
+                            s.auth_url = None;
+                        });
+                        state.log("INFO", "tunnel", "Tailscale signed in and online");
+                        return Ok(());
+                    }
+                    let bs = st.get("BackendState").and_then(|v| v.as_str()).unwrap_or("");
+                    if bs != "Running"
+                        && let Some(u) = st
+                            .get("AuthURL")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                    {
+                        surface_auth_url(u.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if !child_done {
+        let _ = child.kill().await;
+    }
+    bail!("timed out waiting for Tailscale sign-in to complete")
+}
+
+fn is_funnel_not_enabled_text(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("funnel is not enabled") || low.contains("login.tailscale.com/f/funnel")
+}
+
+fn is_unknown_yes_flag_error(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("flag provided but not defined: -yes")
+        || low.contains("unknown flag: --yes")
+        || low.contains("unknown shorthand flag")
 }
 
 async fn enable_funnel_with_retry(
@@ -1109,54 +1300,159 @@ async fn enable_funnel_with_retry(
     local_port: u16,
     open_browser: bool,
 ) -> Result<()> {
+    update_tunnel_status(state, |s| {
+        s.state = "configuring_funnel".into();
+        s.auth_url = None;
+        s.detail = Some(format!("Enabling Tailscale Funnel on local port {local_port}..."));
+    });
+
     if should_reset_funnel_before_enable(bins.using_system_daemon) {
         let _ = run_tailscale_cmd(bins, &["funnel", "--bg", "reset"]).await;
     }
-    let port_str = local_port.to_string();
 
-    for attempt in 0..40 {
-        let (ok, stdout, stderr) = run_tailscale_cmd(bins, &["funnel", "--bg", &port_str]).await?;
-        let combined = format!("{stdout}\n{stderr}");
-        if ok {
+    let port_str = local_port.to_string();
+    let deadline = Instant::now() + FUNNEL_WAIT_TIMEOUT;
+    let mut use_yes_flag = true;
+    let mut prompted_url: Option<String> = None;
+
+    while Instant::now() < deadline {
+        let mut args = vec!["funnel".to_string(), "--bg".to_string()];
+        if use_yes_flag {
+            args.push("--yes".to_string());
+        }
+        args.push(port_str.clone());
+
+        let (mut child, mut line_rx) = spawn_streaming_tailscale(bins, &args)?;
+        let mut collected = String::new();
+        let mut saw_funnel_disabled = false;
+        let mut child_exit: Option<std::process::ExitStatus> = None;
+
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            tokio::select! {
+                maybe_line = line_rx.recv() => {
+                    match maybe_line {
+                        Some(line) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            collected.push_str(trimmed);
+                            collected.push('\n');
+                            state.log("INFO", "tunnel", redact_for_terminal(trimmed));
+
+                            if is_funnel_not_enabled_text(trimmed) {
+                                saw_funnel_disabled = true;
+                            }
+                            if saw_funnel_disabled
+                                && let Some(url) = extract_https_url(trimmed)
+                                && prompted_url.as_deref() != Some(url.as_str())
+                            {
+                                prompted_url = Some(url.clone());
+                                update_tunnel_status(state, |s| {
+                                    s.state = "needs_funnel_enable".into();
+                                    s.funnel_enable_url = Some(url.clone());
+                                    s.detail = Some(format!(
+                                        "Enable Tailscale Funnel on your tailnet: {url}"
+                                    ));
+                                });
+                                println!(
+                                    "\n[Tailscale] Funnel is not enabled on your tailnet. Enable it here:\n  {url}\n  (Opened in browser and clickable in loopback dashboard. Manual fallback: tailscale funnel --bg {local_port})\n"
+                                );
+                                if open_browser {
+                                    let _ = open::that(&url);
+                                }
+                            } else if saw_funnel_disabled && prompted_url.is_none() {
+                                update_tunnel_status(state, |s| {
+                                    s.state = "needs_funnel_enable".into();
+                                    s.detail = Some(
+                                        "Funnel is not enabled on your tailnet; waiting for enable URL..."
+                                            .into(),
+                                    );
+                                });
+                            }
+                        }
+                        None => {
+                            // Streams closed; wait briefly for process exit status.
+                            if let Ok(Ok(st)) = tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                                child_exit = Some(st);
+                            }
+                            break;
+                        }
+                    }
+                }
+                wait_res = child.wait() => {
+                    if let Ok(st) = wait_res {
+                        child_exit = Some(st);
+                    }
+                    // Drain any remaining buffered output lines before inspecting exit status.
+                    while let Ok(line) = line_rx.try_recv() {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            collected.push_str(trimmed);
+                            collected.push('\n');
+                            state.log("INFO", "tunnel", redact_for_terminal(trimmed));
+                            if is_funnel_not_enabled_text(trimmed) {
+                                saw_funnel_disabled = true;
+                            }
+                        }
+                    }
+                    break;
+                }
+                _ = tokio::time::sleep(remaining) => {
+                    let _ = child.kill().await;
+                    bail!("timed out waiting for Tailscale Funnel to be enabled on your tailnet");
+                }
+            }
+        }
+
+        if let Some(status) = child_exit
+            && status.success()
+        {
+            update_tunnel_status(state, |s| {
+                s.funnel_enable_url = None;
+            });
             state.log("INFO", "tunnel", "Tailscale Funnel enabled");
             return Ok(());
         }
-        if !combined.trim().is_empty() {
+
+        if use_yes_flag && is_unknown_yes_flag_error(&collected) {
             state.log(
-                "WARN",
+                "INFO",
                 "tunnel",
-                format!(
-                    "tailscale funnel attempt {}: {}",
-                    attempt + 1,
-                    combined.trim()
-                ),
+                "Tailscale CLI does not accept --yes on funnel; retrying without --yes",
             );
+            use_yes_flag = false;
+            continue;
         }
-        if combined.to_lowercase().contains("funnel is not enabled")
-            || combined.contains("login.tailscale.com/f/funnel")
-        {
-            if attempt == 0 {
-                let enable_url = extract_https_url(&combined)
+
+        if saw_funnel_disabled {
+            if prompted_url.is_none() {
+                let fallback_url = extract_https_url(&collected)
                     .unwrap_or_else(|| "https://login.tailscale.com/admin/dns".to_string());
+                prompted_url = Some(fallback_url.clone());
                 update_tunnel_status(state, |s| {
                     s.state = "needs_funnel_enable".into();
-                    s.funnel_enable_url = Some(enable_url.clone());
-                    s.detail = Some(
-                        "Enable Tailscale Funnel on your tailnet (one-time click).".into(),
-                    );
+                    s.funnel_enable_url = Some(fallback_url.clone());
+                    s.detail = Some(format!(
+                        "Enable Tailscale Funnel on your tailnet: {fallback_url}"
+                    ));
                 });
                 println!(
-                    "\n[Tailscale] Funnel is not enabled yet (enable URL hidden; opened in browser or available in loopback dashboard).\n"
+                    "\n[Tailscale] Funnel is not enabled on your tailnet. Enable it here:\n  {fallback_url}\n  (Opened in browser and clickable in loopback dashboard. Manual fallback: tailscale funnel --bg {local_port})\n"
                 );
                 if open_browser {
-                    let _ = open::that(&enable_url);
+                    let _ = open::that(&fallback_url);
                 }
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
             continue;
         }
-        bail!("tailscale funnel --bg {local_port} failed: {combined}");
+
+        let safe_err = redact_for_terminal(collected.trim());
+        bail!("tailscale funnel --bg {local_port} failed: {safe_err}");
     }
+
     bail!("timed out waiting for Tailscale Funnel to be enabled on your tailnet")
 }
 
@@ -1172,24 +1468,7 @@ fn infer_installer_log_level(line: &str) -> &'static str {
 }
 
 fn redact_for_terminal(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = match (rest.find("http://"), rest.find("https://")) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    } {
-        out.push_str(&rest[..start]);
-        out.push_str("[hidden]");
-        let after = &rest[start..];
-        let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\''))
-            .unwrap_or(after.len());
-        rest = &after[end..];
-    }
-    out.push_str(rest);
-    out
+    redact_public_secrets(input, None)
 }
 
 fn extract_https_url(text: &str) -> Option<String> {
@@ -1204,15 +1483,12 @@ mod tests {
 
     #[test]
     fn login_args_preserve_system_hostname() {
-        assert_eq!(
-            build_login_args("laca-mcp", true),
-            vec!["up", "--timeout=5s"]
-        );
+        assert_eq!(build_login_args("laca-mcp", true), vec!["up"]);
         assert_eq!(
             build_login_args("laca-mcp", false),
-            vec!["up", "--hostname=laca-mcp", "--timeout=5s"]
+            vec!["up", "--hostname=laca-mcp"]
         );
-        assert_eq!(build_login_args("   ", false), vec!["up", "--timeout=5s"]);
+        assert_eq!(build_login_args("   ", false), vec!["up"]);
     }
 
     #[test]
@@ -1222,15 +1498,52 @@ mod tests {
     }
 
     #[test]
-    fn redact_for_terminal_strips_urls() {
+    fn redact_for_terminal_only_masks_public_tunnel_urls_and_tokens() {
         assert_eq!(
             redact_for_terminal("Visit https://login.tailscale.com/a/12345 now"),
-            "Visit [hidden] now"
+            "Visit https://login.tailscale.com/a/12345 now"
+        );
+        assert_eq!(
+            redact_for_terminal("Enable at https://login.tailscale.com/f/funnel?node=n123"),
+            "Enable at https://login.tailscale.com/f/funnel?node=n123"
+        );
+        assert_eq!(
+            redact_for_terminal("Funnel live at https://my-pc.tail99.ts.net/mcp"),
+            "Funnel live at [hidden]"
         );
         assert_eq!(
             redact_for_terminal("Plain status line without urls"),
             "Plain status line without urls"
         );
+    }
+
+    #[test]
+    fn is_tailscale_authenticated_accepts_running_online_or_dnsname() {
+        assert!(is_tailscale_authenticated(&serde_json::json!({
+            "BackendState": "Running",
+            "Self": { "Online": true, "DNSName": "" }
+        })));
+        assert!(is_tailscale_authenticated(&serde_json::json!({
+            "BackendState": "Running",
+            "Self": { "Online": false, "DNSName": "host.tail123.ts.net." }
+        })));
+        assert!(!is_tailscale_authenticated(&serde_json::json!({
+            "BackendState": "NeedsLogin",
+            "Self": { "Online": true, "DNSName": "host.tail123.ts.net." }
+        })));
+        assert!(!is_tailscale_authenticated(&serde_json::json!({
+            "BackendState": "Stopped",
+            "Self": { "Online": false, "DNSName": "host.tail123.ts.net." }
+        })));
+    }
+
+    #[test]
+    fn funnel_prompt_and_yes_flag_helpers_detect_expected_output() {
+        assert!(is_funnel_not_enabled_text("Funnel is not enabled on your tailnet."));
+        assert!(is_funnel_not_enabled_text("https://login.tailscale.com/f/funnel?node=nQczAVMfvC21CNTRL"));
+        assert!(!is_funnel_not_enabled_text("Available on the internet:"));
+        assert!(is_unknown_yes_flag_error("flag provided but not defined: -yes"));
+        assert!(!is_unknown_yes_flag_error("Funnel is not enabled"));
     }
 
     #[test]

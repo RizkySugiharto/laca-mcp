@@ -7,7 +7,7 @@ Step-by-step guide to linking your local `laca` MCP server with **Gemini Web** (
 ## Prerequisites
 
 - `laca` is running (`laca setup` or `laca start`) with an active **public HTTPS tunnel** (`https://<your-node>.ts.net/mcp` or `https://<random>.trycloudflare.com/mcp`).
-- You have your **6-digit LACA Setup PIN** from the loopback dashboard at `http://127.0.0.1:3789/` (masked behind the eye-toggle button; CLI output intentionally redacts secrets and URLs).
+- You have your **6-digit LACA Setup PIN** from the loopback dashboard at `http://127.0.0.1:3789/` (masked behind the eye-toggle button; CLI output intentionally redacts your Public MCP URL, Approval PIN, and OAuth client secret).
 
 > **Why public HTTPS is required:** Google's cloud backend calls your MCP URL directly (`User-Agent: Google`). Private `http://127.0.0.1` or `localhost` URLs fail in Gemini Web with error `case 1005`.
 

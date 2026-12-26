@@ -9,18 +9,21 @@
 1. **Add `tunnel.tailscale_install_mode`** (`src/config.rs`):
    - `"auto"` *(default)*: try OS package managers first; automatically fall back to rootless userspace binary download (`<data_dir>/bin/tailscale`) if package managers are missing, fail, time out, or UAC/`sudo` is unavailable.
    - `"cli"`: package-manager-only; return an actionable error instead of downloading raw binaries.
-   - `"userspace"`: skip OS package managers and use rootless userspace binaries directly (still reuses an already-running system Tailscale daemon when `reuse_system_tailscale = true`).
-2. **Package-manager-first CLI bootstrap** (`src/tunnel/tailscale.rs`):
-   - **Windows**: `winget install --id Tailscale.Tailscale --exact --accept-source-agreements --accept-package-agreements --silent`, then `choco install tailscale -y`, then `scoop install tailscale`. Re-probes standard, Chocolatey, Scoop, and `PATH` locations without requiring a shell restart, and starts the `Tailscale` service via `sc start Tailscale` if stopped.
+   - `"userspace"`: skip OS package managers and system-daemon reuse; use rootless userspace binaries directly.
+2. **Package-manager-first CLI bootstrap & no split-brain reuse** (`src/tunnel/tailscale.rs`):
+   - **Existing system install**: If system Tailscale is already installed on disk (`reuse_system_tailscale = true`, `tailscale_install_mode != "userspace"`), probe with a 4s timeout and attempt a fast start (Windows `tailscale-ipn.exe` + `sc start Tailscale`, macOS `open -a Tailscale` / `brew services`, Linux `systemctl start tailscaled`, max 6s). Never re-run package managers or silently fall back to a separate userspace `tailscaled` (which causes redundant downloads and split-brain login state); fail fast with actionable instructions if the daemon cannot be reached.
+   - **Windows**: `winget install --id Tailscale.Tailscale --exact --accept-source-agreements --accept-package-agreements --silent`, then `choco install tailscale -y`, then `scoop install tailscale`. Re-probes standard, Chocolatey, Scoop, and `PATH` locations without requiring a shell restart, and starts the `Tailscale` service if stopped.
    - **macOS**: `brew install --cask tailscale`, falling back to `brew install tailscale`; launches `Tailscale.app` (`open -a Tailscale`) or `brew services start tailscale` if the daemon is not yet responding.
    - **Linux**: official `https://tailscale.com/install.sh` via `sh`. Interactive `laca setup` allows normal `sudo` prompts; non-interactive `laca start` checks root or `sudo -n true` so background startup never hangs on a hidden password prompt. If passwordless `sudo` is unavailable, `laca` emits an explicit instruction telling Linux/Unix users to run `sudo laca setup` or `sudo laca start` (and falls back to userspace mode under `"auto"`).
-   - Bound every installer invocation to 180 seconds, stream lines into `AppState.logs` (`source = "tunnel"`) for the loopback dashboard logs modal, and redact URLs before printing any line to CLI stdout/stderr.
+   - Bound every installer invocation to 180 seconds, stream lines into `AppState.logs` (`source = "tunnel"`) for the loopback dashboard logs modal, and redact Public MCP URLs (`*.ts.net`, `*.trycloudflare.com`) and OAuth tokens in CLI stdout/stderr while keeping Tailscale login and Funnel links visible.
 3. **Foreground install in `laca setup` and automatic bootstrap in `laca start`**:
    - Interactive `laca setup` runs `prepare_tailscale_for_setup` immediately after the user selects `Tailscale Funnel` (even if the user later chooses "Save config and exit"), deferring login and Funnel activation until server start.
    - `--non-interactive --no-start` skips installation until `laca start`.
-4. **System Tailscale safety invariants**:
+4. **System Tailscale safety & streaming invariants**:
    - Omit `--hostname=<tailscale_hostname>` when running `tailscale up` against a system Tailscale daemon so existing machine names are preserved.
+   - Stream `tailscale up` (without premature `--timeout=5s` cancellation) alongside a 1.5s `status --json` poller, accepting `BackendState == "Running"` with `Self.Online` or non-empty `Self.DNSName`.
    - Run `tailscale funnel --bg reset` only on `laca`'s app-scoped userspace daemon so existing Funnel services on system Tailscale are never wiped.
+   - Stream `tailscale funnel --bg --yes <port>` (with automatic retry without `--yes` on older Tailscale CLIs) so `"Funnel is not enabled"` and the exact `https://login.tailscale.com/f/funnel?node=...` URL are surfaced immediately without deadlocking on `cmd.output()`.
 
 ## Alternatives Considered
 

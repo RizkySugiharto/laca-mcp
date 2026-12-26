@@ -20,33 +20,36 @@ How `laca` automatically exposes `http://127.0.0.1:<port>` over public HTTPS wit
 stateDiagram-v2
     [*] --> bootstrapping
     bootstrapping --> installing: No system Tailscale & no cached binary
-    bootstrapping --> needs_login: Binary ready, BackendState != Running
-    bootstrapping --> funnel_enable: Already Running & Online
-    installing --> needs_login: Downloaded & userspace tailscaled up
-    needs_login --> funnel_enable: User signs in via AuthURL (<=3m poll)
-    funnel_enable --> needs_funnel_enable: "Funnel is not enabled" detected
-    needs_funnel_enable --> running: User clicks admin enable link (<=2m poll)
-    funnel_enable --> running: tailscale funnel --bg <port> succeeds
+    bootstrapping --> connecting: Binary ready, BackendState == Stopped
+    bootstrapping --> needs_login: Binary ready, NeedsLogin / NoState
+    bootstrapping --> configuring_funnel: Already Running (Online or DNSName)
+    installing --> needs_login: Installed & daemon ready
+    connecting --> configuring_funnel: Reconnected via streaming tailscale up
+    connecting --> needs_login: AuthURL emitted
+    needs_login --> configuring_funnel: User signs in via AuthURL (<=5m stream + 1.5s poll)
+    configuring_funnel --> needs_funnel_enable: Streaming funnel detects enable URL
+    needs_funnel_enable --> running: User clicks admin enable link (<=5m stream)
+    configuring_funnel --> running: tailscale funnel --bg --yes <port> succeeds
     running --> running: 45s /health watchdog (re-applies funnel after 2 failures)
     bootstrapping --> error: Fatal setup error (server stays up locally)
 ```
 
 ### Package-Manager-First Bootstrap (`tailscale_install_mode = "auto"`)
-1. **System Reuse First (`reuse_system_tailscale = true`)**: Probes standard install paths (`C:\Program Files\Tailscale\tailscale.exe`, Chocolatey/Scoop paths, `/Applications/Tailscale.app/Contents/MacOS/Tailscale`, `/opt/homebrew/bin/tailscale`, `/usr/local/bin/tailscale`, `/usr/bin/tailscale`, and `PATH`) with `tailscale status --json`. If a system daemon responds (or starts via `sc start Tailscale` / `open -a Tailscale` / `brew services start tailscale` / `systemctl start tailscaled`), `laca` reuses it directly.
-2. **OS Package-Manager Install** (skipped only when `tailscale_install_mode = "userspace"`):
+1. **System Reuse First (`reuse_system_tailscale = true`)**: Probes standard install paths (`C:\Program Files\Tailscale\tailscale.exe`, Chocolatey/Scoop paths, `/Applications/Tailscale.app/Contents/MacOS/Tailscale`, `/opt/homebrew/bin/tailscale`, `/usr/local/bin/tailscale`, `/usr/bin/tailscale`, and `PATH`) with a 4-second `tailscale status --json` timeout. If the daemon is stopped, `laca` attempts a fast start (on Windows: launches `tailscale-ipn.exe` if present + `sc start Tailscale`; on macOS: `open -a Tailscale` / `brew services start tailscale`; on Linux: `systemctl start tailscaled`) and polls every 500ms up to 6 seconds. When system Tailscale is already installed on disk, `laca` **never** re-runs package managers or silently switches to a separate userspace `tailscaled` (preventing redundant downloads and split-brain logins); if its daemon remains unreachable, `laca` returns an actionable error instructing the user to start Tailscale or explicitly set `tunnel.tailscale_install_mode = "userspace"`.
+2. **OS Package-Manager Install** (runs only when system Tailscale is not installed and `tailscale_install_mode != "userspace"`):
    - **Windows**: `winget install --id Tailscale.Tailscale --exact --accept-source-agreements --accept-package-agreements --silent`, then `choco install tailscale -y`, then `scoop install tailscale`.
    - **macOS**: `brew install --cask tailscale`, falling back to `brew install tailscale`.
    - **Linux**: official `https://tailscale.com/install.sh` via `sh`. Interactive `laca setup` allows normal `sudo` prompts; non-interactive `laca start` checks root or `sudo -n true` so background startup never hangs, and prints an instruction to run `sudo laca setup` or `sudo laca start` when passwordless `sudo` is unavailable.
-   - All installer commands have a 180-second timeout, stream output into the loopback dashboard logs modal (`source = "tunnel"`), and redact URLs in CLI stdout/stderr.
+   - All installer commands have a 180-second timeout, stream output into the loopback dashboard logs modal (`source = "tunnel"`), and redact Public MCP URLs (`*.ts.net`, `*.trycloudflare.com`) and OAuth tokens in CLI stdout/stderr while keeping Tailscale login and Funnel links visible.
 3. **App-Scoped Rootless Fallback** (used automatically under `"auto"` if CLI install is missing, fails, or UAC/`sudo` is unavailable; used directly under `"userspace"`): Fetches `https://pkgs.tailscale.com/stable/?mode=json` and installs binaries under `<data_dir>/bin/tailscale/`:
    - **Windows**: Downloads the official `.msi` for x64/ARM64 and runs `msiexec /a <msi> /qn TARGETDIR=<dir>` (administrative file unpack — **no UAC prompt**, **no kernel VPN driver**), then extracts `tailscale.exe` and `tailscaled.exe`.
    - **Linux**: Downloads the official `.tgz` tarball for `amd64`/`arm64` and unpacks `tailscale` + `tailscaled` (`0755`).
    - **macOS**: Reuses Homebrew-installed binaries when present, or prompts for `Tailscale.app`.
 4. **Userspace Daemon** *(fallback/userspace mode only)*: Spawns `tailscaled --tun=userspace-networking --state=<data_dir>/tailscale/tailscaled.state --statedir=<data_dir>/tailscale` bound to an app-scoped control socket (`127.0.0.1:41112` on Windows; `<data_dir>/tailscale/tailscaled.sock` on Unix) and waits up to 15 seconds for readiness.
 
-### Guided Auth, Funnel Enable & Watchdog
-- **Login**: Runs `tailscale up --timeout=5s` (adding `--hostname=<tailscale_hostname>` only for app-scoped userspace `tailscaled`, preserving the existing machine hostname on system Tailscale), extracts `AuthURL` from stdout/stderr or `tailscale status --json`, opens the browser, updates `TunnelStatus.auth_url` (visible on the loopback dashboard), and polls every 3s for up to 3 minutes until `BackendState == "Running"` and `Self.Online == true`.
-- **Funnel Activation**: Runs `tailscale funnel --bg reset` only on `laca`'s app-scoped userspace daemon (skipped on system Tailscale so other Funnel routes stay intact), then runs `tailscale funnel --bg <port>`. If stderr reports `"Funnel is not enabled"` (or a `login.tailscale.com/f/funnel` URL), `laca` extracts the exact one-click enable URL, opens it in the browser, and retries every 3s (up to 40 attempts).
+### Guided Auth, Streaming Funnel Enable & Watchdog
+- **Login**: Treats `BackendState == "Running"` with (`Self.Online == true` or non-empty `Self.DNSName`) as authenticated immediately. For `Stopped` sessions, enters `connecting` and reconnects cleanly without flashing `Sign in required` unless an `AuthURL` is emitted. For `NeedsLogin` / `NoState`, streams `tailscale up` (omitting `--timeout=5s` so auth is never cancelled prematurely, and omitting `--hostname` on system Tailscale) alongside a 1.5-second `tailscale status --json` poller (up to 5 minutes), printing the exact `https://login.tailscale.com/a/...` URL in the terminal, showing it in the dashboard, and opening the browser automatically.
+- **Funnel Activation**: Transitions status immediately to `configuring_funnel`, skips `tailscale funnel --bg reset` on system Tailscale, and streams `tailscale funnel --bg --yes <port>` line-by-line (automatically falling back to `tailscale funnel --bg <port>` on older Tailscale CLIs that do not accept `--yes`). Because `tailscale funnel` blocks while waiting for tailnet Funnel enablement, streaming detects `"Funnel is not enabled"` and the exact `https://login.tailscale.com/f/funnel?node=...` URL immediately without hanging, prints it in CLI, shows a clickable link in the dashboard (`needs_funnel_enable`), opens the browser, and completes automatically as soon as the user clicks Enable.
 - **Origin Persistence**: Reads `Self.DNSName`, sets `https://<dns_name>` as `TunnelStatus.public_url`, and persists `server.public_base_url` to `config.toml` so OAuth metadata resolves the public origin immediately on future starts.
 - **Sleep/Wake Watchdog (`watchdog_enabled = true`)**: Every 45 seconds, checks `GET https://<dns_name>/health` (10s timeout). After 2 consecutive failures, ensures userspace `tailscaled` is alive and re-applies `tailscale funnel --bg <port>`.
 

@@ -4,7 +4,44 @@ pub mod tailscale;
 use crate::state::{AppState, TunnelStatus};
 use anyhow::Result;
 use chrono::Utc;
-use std::sync::Arc;
+use regex::Regex;
+use std::sync::{Arc, OnceLock};
+
+/// Redact only sensitive public secrets from terminal/log text:
+/// - Public tunnel/MCP URLs (`*.ts.net`, `*.trycloudflare.com`, and optional `extra_public_origin`)
+/// - LACA OAuth bearer/refresh tokens (`laca_at_*`, `laca_rt_*`)
+///
+/// Preserves local URLs (`127.0.0.1`, `localhost`), Tailscale login/Funnel URLs (`login.tailscale.com`),
+/// GitHub URLs, and local filesystem paths.
+pub fn redact_public_secrets(input: &str, extra_public_origin: Option<&str>) -> String {
+    static PUBLIC_TUNNEL_RE: OnceLock<Regex> = OnceLock::new();
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+
+    let mut out = input.to_string();
+    if let Some(origin) = extra_public_origin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let origin_clean = origin.trim_end_matches('/');
+        if !origin_clean.is_empty() {
+            let escaped = regex::escape(origin_clean);
+            if let Ok(re) = Regex::new(&format!(r"(?i){escaped}[^\s)\]\x22']*")) {
+                out = re.replace_all(&out, "[hidden]").into_owned();
+            }
+        }
+    }
+
+    let tunnel_re = PUBLIC_TUNNEL_RE.get_or_init(|| {
+        Regex::new(r"(?i)https?://[^\s/)\]\x22']*\.(?:ts\.net|trycloudflare\.com)[^\s)\]\x22']*")
+            .expect("valid tunnel url regex")
+    });
+    out = tunnel_re.replace_all(&out, "[hidden]").into_owned();
+
+    let token_re = TOKEN_RE.get_or_init(|| {
+        Regex::new(r"\blaca_(?:at|rt)_[A-Za-z0-9_-]+").expect("valid token regex")
+    });
+    token_re.replace_all(&out, "[hidden]").into_owned()
+}
 
 pub fn update_tunnel_status<F>(state: &AppState, mutate: F)
 where
@@ -86,5 +123,31 @@ mod tests {
         });
         let second = state.tunnel_status.read().phase_started_at;
         assert!(second > first);
+    }
+
+    #[test]
+    fn redact_public_secrets_masks_only_public_tunnel_urls_and_tokens() {
+        assert_eq!(
+            redact_public_secrets(
+                "Active at https://my-pc.tail1234.ts.net/mcp and https://abc.trycloudflare.com/mcp",
+                None
+            ),
+            "Active at [hidden] and [hidden]"
+        );
+        assert_eq!(
+            redact_public_secrets("Bearer laca_at_secret123 and laca_rt_refresh456", None),
+            "Bearer [hidden] and [hidden]"
+        );
+        // Local dashboard, Tailscale login, Funnel enable URLs, and paths stay visible.
+        let safe = "Open http://127.0.0.1:3789/ or https://login.tailscale.com/a/abc123 or https://login.tailscale.com/f/funnel?node=n123 at C:\\Users\\dev\\.laca";
+        assert_eq!(redact_public_secrets(safe, None), safe);
+        // Custom public_base_url is also redacted when provided.
+        assert_eq!(
+            redact_public_secrets(
+                "Endpoint https://mcp.example.org/mcp ready",
+                Some("https://mcp.example.org")
+            ),
+            "Endpoint [hidden] ready"
+        );
     }
 }
