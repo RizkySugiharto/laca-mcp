@@ -110,7 +110,7 @@ enum Commands {
         #[arg(long)]
         trust_annotations: bool,
         /// Automatically open the loopback status dashboard in your browser
-        #[arg(long)]
+        #[arg(long, alias = "open")]
         open_ui: bool,
     },
     /// Run as a local stdio MCP server (for Antigravity CLI, OpenClaude, Claude Code, Codex)
@@ -132,10 +132,41 @@ enum Commands {
         /// Action: enable | disable | status
         action: String,
     },
+    /// Check for or install the latest stable version of laca (GitHub Releases, npm, or cargo)
+    Update {
+        /// Only check if a newer stable version is available (do not modify binaries)
+        #[arg(long)]
+        check: bool,
+        /// Target a specific release tag/version (e.g. 0.3.0 or v0.3.0) to pin or downgrade
+        #[arg(long)]
+        version: Option<String>,
+        /// Skip interactive confirmation prompt
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Update source override: auto | github | npm | cargo
+        #[arg(long, value_enum, default_value_t = laca::update::UpdateSource::Auto)]
+        source: laca::update::UpdateSource,
+        /// GitHub repository (owner/name) for release checks and downloads
+        #[arg(long, env = "LACA_REPO", default_value = laca::update::DEFAULT_REPO)]
+        repo: String,
+    },
+    /// Uninstall laca (removes binary, OS autostart, and optional user data)
+    Uninstall {
+        /// Preview what would be removed without modifying files or settings
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompts (preserves data directory unless --purge is set)
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Also delete the user data directory (config.toml, OAuth tokens, caches) and binary cache
+        #[arg(long)]
+        purge: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    laca::update::cleanup_old_binaries();
     let cli = Cli::parse();
 
     // Stdio mode MUST keep stdout clean for JSON-RPC — send all logs to stderr
@@ -199,12 +230,18 @@ async fn main() -> Result<()> {
             let all_skills = state.skills_for_session("default");
             println!("=== LACA Status ===");
             println!("Version:            {}", env!("CARGO_PKG_VERSION"));
-            println!("Data dir:           [hidden]");
-            println!("Config file:        [hidden]");
-            println!("Local MCP URL:      [hidden]");
-            println!("Dashboard URL:      [hidden - open with `laca start --open`]");
+            println!("Data dir:           {}", data_dir.display());
+            println!("Config file:        {}", laca::config::config_path(&data_dir).display());
+            println!(
+                "Local MCP URL:      http://{}:{}/mcp",
+                cfg.server.host, cfg.server.port
+            );
+            println!(
+                "Dashboard URL:      http://{}:{}/",
+                cfg.server.host, cfg.server.port
+            );
             if cfg.server.public_base_url.is_some() {
-                println!("Last Public MCP:    [hidden]");
+                println!("Last Public MCP:    [hidden - view in loopback dashboard]");
             }
             println!("Tunnel provider:    {}", cfg.tunnel.provider);
             if cfg.tunnel.provider.eq_ignore_ascii_case("tailscale") {
@@ -222,11 +259,19 @@ async fn main() -> Result<()> {
                 }
             );
             println!("Filesystem access:  Any directory (full local access)");
-            println!("Default CWD:        [hidden]");
+            println!("Default CWD:        {}", state.default_cwd.display());
             println!("OAuth Approval PIN: [hidden - view in loopback dashboard]");
-            if state.oauth.static_client_credentials().is_some() {
-                println!("Static OAuth ID:    [hidden]");
-                println!("Static OAuth Sec:   [hidden]");
+            if let Some((client_id, _secret)) = state.oauth.static_client_credentials() {
+                println!("Static OAuth ID:    {client_id}");
+                println!("Static OAuth Sec:   [hidden - view in loopback dashboard]");
+            }
+            if let Some(upd) = laca::update::load_cached_update_info(&data_dir)
+                && upd.update_available
+            {
+                println!(
+                    "Update available:   v{} (run `laca update`)",
+                    upd.latest_version
+                );
             }
             println!("Local Skills:       {}", all_skills.all().len());
             println!(
@@ -251,8 +296,8 @@ async fn main() -> Result<()> {
         }
         Commands::Autostart { action } => match action.to_lowercase().as_str() {
             "enable" | "on" => {
-                let _p = autostart::enable_autostart()?;
-                println!("Enabled autostart. (path hidden)");
+                let p = autostart::enable_autostart()?;
+                println!("Enabled autostart at {}", p.display());
                 Ok(())
             }
             "disable" | "off" => {
@@ -268,14 +313,49 @@ async fn main() -> Result<()> {
                 Ok(())
             }
             _ => {
-                let (enabled, _p) = autostart::autostart_status()?;
+                let (enabled, p) = autostart::autostart_status()?;
                 println!(
-                    "Autostart: {} (path hidden)",
-                    if enabled { "enabled" } else { "disabled" }
+                    "Autostart: {} ({})",
+                    if enabled { "enabled" } else { "disabled" },
+                    p.display()
                 );
                 Ok(())
             }
         },
+        Commands::Update {
+            check,
+            version,
+            yes,
+            source,
+            repo,
+        } => {
+            laca::update::run_update_command(
+                &data_dir,
+                laca::update::UpdateOptions {
+                    check_only: check,
+                    target_version: version,
+                    yes,
+                    source,
+                    repo,
+                },
+            )
+            .await
+        }
+        Commands::Uninstall {
+            dry_run,
+            yes,
+            purge,
+        } => {
+            laca::uninstall::run_uninstall_command(
+                &data_dir,
+                laca::uninstall::UninstallOptions {
+                    dry_run,
+                    yes,
+                    purge,
+                },
+            )
+            .await
+        }
     }
 }
 
@@ -407,8 +487,9 @@ async fn run_setup_wizard(
 
     println!();
     println!(
-        "  {} Saved config (path hidden)",
-        style("✔").green().bold()
+        "  {} Saved config to {}",
+        style("✔").green().bold(),
+        laca::config::config_path(&data_dir).display()
     );
     println!(
         "  {} Tunnel provider:   {}",
@@ -456,7 +537,8 @@ fn normalize_tunnel_provider(raw: &str) -> String {
 async fn run_http_server(data_dir: PathBuf, cfg: AppConfig, open_ui: bool) -> Result<()> {
     let host = cfg.server.host.clone();
     let port = cfg.server.port;
-    let state = AppState::build(data_dir, cfg)?;
+    let check_updates = cfg.update.check_on_startup;
+    let state = AppState::build(data_dir.clone(), cfg)?;
 
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
@@ -468,8 +550,26 @@ async fn run_http_server(data_dir: PathBuf, cfg: AppConfig, open_ui: bool) -> Re
         .with_context(|| format!("failed binding {addr} (is another instance running?)"))?;
 
     let local_dashboard = format!("http://{host}:{port}/");
-    println!("\nLACA MCP server started (dashboard URL hidden - open with --open).");
-    println!("  Filesystem access:       Any directory (starting CWD hidden)");
+    println!("\nLACA MCP server started.");
+    println!("  Dashboard URL:           {local_dashboard}");
+    println!("  Local MCP URL:           http://{host}:{port}/mcp");
+    if let Some(upd) = laca::update::load_cached_update_info(&data_dir)
+        && upd.update_available
+    {
+        println!(
+            "  Update available:        v{} -> v{} (run `laca update`)",
+            upd.current_version, upd.latest_version
+        );
+    }
+    let update_repo = std::env::var("LACA_REPO")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| laca::update::DEFAULT_REPO.to_string());
+    laca::update::spawn_passive_update_check(data_dir, update_repo, check_updates);
+    println!(
+        "  Filesystem access:       Any directory (starting CWD: {})",
+        state.default_cwd.display()
+    );
     println!(
         "  Local skills discovered: {}",
         state.skills_for_session("default").all().len()
@@ -478,6 +578,7 @@ async fn run_http_server(data_dir: PathBuf, cfg: AppConfig, open_ui: bool) -> Re
         "  Downstream MCP servers:  {}",
         state.downstream.configured_server_names().len()
     );
+    println!("  Public MCP URL:          [hidden - view in loopback dashboard]");
     println!("  OAuth 2.1 Approval PIN:  [hidden - view in loopback dashboard]\n");
 
     // Pre-warm configured downstream MCP servers asynchronously in parallel so first ToolSearch / invoke is instant.
@@ -485,6 +586,7 @@ async fn run_http_server(data_dir: PathBuf, cfg: AppConfig, open_ui: bool) -> Re
 
     // Spawn tunnel supervisor in background so HTTP server is immediately ready for Funnel healthchecks
     let state_tunnel = state.clone();
+    let dashboard_for_tunnel = local_dashboard.clone();
     tokio::spawn(async move {
         if let Err(err) = start_tunnel_supervisor(state_tunnel.clone(), true).await {
             let safe_err = redact_sensitive_text(&format!("{err:#}"));
@@ -498,12 +600,11 @@ async fn run_http_server(data_dir: PathBuf, cfg: AppConfig, open_ui: bool) -> Re
             let ts = state_tunnel.tunnel_status.read().clone();
             if ts.mcp_url.is_some() {
                 println!("============================================================");
-                println!("  READY FOR GEMINI WEB!");
-                println!("  1. Open Gemini Web Developer Mode (Settings -> Connected Apps)");
-                println!("  2. Click 'Create new' and paste MCP Server URL");
-                println!("       [hidden - copy from loopback dashboard]");
-                println!("  3. Leave Client ID/Secret blank (OAuth 2.1 DCR is automatic)");
-                println!("  4. When prompted, enter your Approval PIN");
+                println!("  READY FOR REMOTE AI CLIENTS (Gemini / ChatGPT / Claude / Grok)!");
+                println!("  1. Open your loopback dashboard: {dashboard_for_tunnel}");
+                println!("  2. Copy your Public MCP URL (masked by default in dashboard)");
+                println!("  3. Paste it into your AI client's custom MCP connector");
+                println!("  4. When prompted, approve with your 6-digit Approval PIN");
                 println!("       [hidden - copy from loopback dashboard]");
                 println!("============================================================\n");
             }
@@ -530,25 +631,5 @@ async fn shutdown_signal() {
 }
 
 fn redact_sensitive_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(idx) = rest.find("https://").or_else(|| rest.find("http://")) {
-        let http_idx = rest.find("http://");
-        let https_idx = rest.find("https://");
-        let start = match (http_idx, https_idx) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => idx,
-        };
-        out.push_str(&rest[..start]);
-        out.push_str("[hidden]");
-        let after = &rest[start..];
-        let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\''))
-            .unwrap_or(after.len());
-        rest = &after[end..];
-    }
-    out.push_str(rest);
-    out
+    laca::tunnel::redact_public_secrets(input, None)
 }

@@ -10,3 +10,5 @@ pub mod state;
 pub mod tools;
 pub mod tunnel;
 pub mod ui;
+pub mod uninstall;
+pub mod update;
