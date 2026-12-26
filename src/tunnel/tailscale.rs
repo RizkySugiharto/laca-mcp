@@ -186,6 +186,7 @@ async fn ensure_tailscale_binaries(
             && (out.status.success()
                 || String::from_utf8_lossy(&out.stdout).contains("BackendState"))
         {
+            state.log("INFO", "tunnel", "Reusing system Tailscale installation");
             return Ok(TailscaleBins {
                 tailscale: sys_ts,
                 tailscaled: None,
@@ -216,6 +217,9 @@ async fn ensure_tailscale_binaries(
             s.detail = Some("Downloading official Tailscale binaries (zero-admin userspace mode)...".into());
         });
         download_tailscale_binaries(&bin_dir).await?;
+        state.log("INFO", "tunnel", "Tailscale userspace binaries ready");
+    } else {
+        state.log("INFO", "tunnel", "Using cached Tailscale userspace binaries");
     }
 
     let socket_arg = if cfg!(windows) {
@@ -536,7 +540,19 @@ async fn enable_funnel_with_retry(
         let (ok, stdout, stderr) = run_tailscale_cmd(bins, &["funnel", "--bg", &port_str]).await?;
         let combined = format!("{stdout}\n{stderr}");
         if ok {
+            state.log("INFO", "tunnel", "Tailscale Funnel enabled");
             return Ok(());
+        }
+        if !combined.trim().is_empty() {
+            state.log(
+                "WARN",
+                "tunnel",
+                format!(
+                    "tailscale funnel attempt {}: {}",
+                    attempt + 1,
+                    combined.trim()
+                ),
+            );
         }
         if combined.to_lowercase().contains("funnel is not enabled")
             || combined.contains("login.tailscale.com/f/funnel")

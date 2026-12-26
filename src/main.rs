@@ -10,7 +10,58 @@ use laca::tunnel::start_tunnel_supervisor;
 use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
+
+struct LogBufferLayer;
+
+#[derive(Default)]
+struct MessageVisitor {
+    message: Option<String>,
+    extras: Vec<String>,
+}
+
+impl tracing::field::Visit for MessageVisitor {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message = Some(value.to_string());
+        } else {
+            self.extras.push(format!("{}={}", field.name(), value));
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let formatted = format!("{value:?}");
+        if field.name() == "message" {
+            self.message = Some(formatted);
+        } else {
+            self.extras.push(format!("{}={}", field.name(), formatted));
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> Layer<S> for LogBufferLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+        let meta = event.metadata();
+        let mut visitor = MessageVisitor::default();
+        event.record(&mut visitor);
+        let mut msg = visitor.message.unwrap_or_default();
+        if !visitor.extras.is_empty() {
+            if !msg.is_empty() {
+                msg.push(' ');
+            }
+            msg.push_str(&visitor.extras.join(" "));
+        }
+        let target = meta.target();
+        let source = if target.contains("tunnel") {
+            "tunnel"
+        } else {
+            "server"
+        };
+        laca::state::global_log_buffer().push(meta.level().as_str(), source, msg);
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -87,13 +138,16 @@ enum Commands {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Stdio mode MUST keep stdout clean for JSON-RPC — send all logs to stderr.
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+    // Stdio mode MUST keep stdout clean for JSON-RPC — send all logs to stderr
+    // and mirror events into the bounded in-memory log buffer for the loopback dashboard.
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let fmt_layer = tracing_subscriber::fmt::layer()
         .with_writer(io::stderr)
-        .with_target(false)
+        .with_target(false);
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt_layer)
+        .with(LogBufferLayer)
         .init();
 
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);

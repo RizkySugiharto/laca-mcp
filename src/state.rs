@@ -323,6 +323,88 @@ impl BackgroundTaskManager {
     }
 }
 
+const LOG_BUFFER_CAP: usize = 1000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub seq: u64,
+    pub timestamp: DateTime<Utc>,
+    pub level: String,
+    pub source: String,
+    pub message: String,
+}
+
+#[derive(Debug, Default)]
+struct LogBufferInner {
+    next_seq: u64,
+    entries: VecDeque<LogEntry>,
+}
+
+/// Bounded in-memory ring buffer capturing tracing events and tunnel subprocess output.
+pub struct LogBuffer {
+    cap: usize,
+    inner: RwLock<LogBufferInner>,
+}
+
+impl LogBuffer {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            inner: RwLock::new(LogBufferInner {
+                next_seq: 1,
+                entries: VecDeque::with_capacity(cap.min(256)),
+            }),
+        }
+    }
+
+    pub fn push(&self, level: &str, source: &str, message: impl Into<String>) {
+        let msg = message.into();
+        let trimmed = msg.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.write();
+        let seq = inner.next_seq;
+        inner.next_seq = seq.saturating_add(1);
+        if inner.entries.len() >= self.cap {
+            inner.entries.pop_front();
+        }
+        inner.entries.push_back(LogEntry {
+            seq,
+            timestamp: Utc::now(),
+            level: level.to_ascii_uppercase(),
+            source: source.to_ascii_lowercase(),
+            message: trimmed.to_string(),
+        });
+    }
+
+    /// Return entries with `seq > since` up to `limit`, plus the current highest sequence number.
+    pub fn query(&self, since: u64, limit: usize) -> (Vec<LogEntry>, u64) {
+        let inner = self.inner.read();
+        let latest_seq = inner.next_seq.saturating_sub(1);
+        let cap = limit.clamp(1, self.cap);
+        if since == 0 {
+            let skip = inner.entries.len().saturating_sub(cap);
+            let entries = inner.entries.iter().skip(skip).cloned().collect();
+            return (entries, latest_seq);
+        }
+        let entries = inner
+            .entries
+            .iter()
+            .filter(|e| e.seq > since)
+            .take(cap)
+            .cloned()
+            .collect();
+        (entries, latest_seq)
+    }
+}
+
+pub fn global_log_buffer() -> Arc<LogBuffer> {
+    static BUF: std::sync::OnceLock<Arc<LogBuffer>> = std::sync::OnceLock::new();
+    BUF.get_or_init(|| Arc::new(LogBuffer::new(LOG_BUFFER_CAP)))
+        .clone()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TunnelStatus {
     pub provider: String,
@@ -332,6 +414,7 @@ pub struct TunnelStatus {
     pub auth_url: Option<String>,
     pub funnel_enable_url: Option<String>,
     pub detail: Option<String>,
+    pub phase_started_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
 }
 
@@ -358,6 +441,7 @@ pub struct AppState {
     pub bg_tasks: Arc<BackgroundTaskManager>,
     pub tunnel_status: RwLock<TunnelStatus>,
     pub events: RwLock<VecDeque<AuditEvent>>,
+    pub logs: Arc<LogBuffer>,
     pub started_at: DateTime<Utc>,
 }
 
@@ -425,6 +509,7 @@ impl AppState {
             bg_tasks: Arc::new(BackgroundTaskManager::new()),
             tunnel_status: RwLock::new(initial_tunnel),
             events: RwLock::new(VecDeque::with_capacity(200)),
+            logs: global_log_buffer(),
             started_at: Utc::now(),
         }))
     }
@@ -598,6 +683,10 @@ impl AppState {
         self.events.read().iter().rev().cloned().collect()
     }
 
+    pub fn log(&self, level: &str, source: &str, message: impl Into<String>) {
+        self.logs.push(level, source, message);
+    }
+
     pub fn effective_origin(&self, fallback_host: Option<&str>) -> String {
         if let Some(ref pub_url) = self.tunnel_status.read().public_url {
             return pub_url.trim_end_matches('/').to_string();
@@ -634,4 +723,43 @@ fn load_persisted_sessions(data_dir: &Path) -> HashMap<String, PersistedSession>
     serde_json::from_str::<PersistedSessionsFile>(&raw)
         .map(|f| f.sessions)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_buffer_evicts_oldest_and_tracks_monotonic_seq() {
+        let buf = LogBuffer::new(3);
+        buf.push("info", "server", "first");
+        buf.push("warn", "tunnel", "second");
+        buf.push("error", "tunnel", "third");
+        buf.push("info", "server", "fourth\n");
+
+        let (all, latest) = buf.query(0, 10);
+        assert_eq!(latest, 4);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].seq, 2);
+        assert_eq!(all[0].level, "WARN");
+        assert_eq!(all[0].source, "tunnel");
+        assert_eq!(all[2].seq, 4);
+        assert_eq!(all[2].message, "fourth");
+
+        let (since_two, latest2) = buf.query(2, 10);
+        assert_eq!(latest2, 4);
+        assert_eq!(since_two.len(), 2);
+        assert_eq!(since_two[0].seq, 3);
+        assert_eq!(since_two[1].seq, 4);
+    }
+
+    #[test]
+    fn log_buffer_ignores_empty_messages() {
+        let buf = LogBuffer::new(5);
+        buf.push("info", "server", "");
+        buf.push("info", "server", "\r\n");
+        let (entries, latest) = buf.query(0, 10);
+        assert!(entries.is_empty());
+        assert_eq!(latest, 0);
+    }
 }

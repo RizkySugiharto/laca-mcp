@@ -2,13 +2,20 @@ use crate::mcp::http::AuthorizeQuery;
 use crate::oauth::RegisteredClient;
 use crate::security::is_strict_local_request;
 use crate::state::AppState;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::Arc;
+
+#[derive(Debug, Deserialize)]
+pub struct LogsQuery {
+    pub since: Option<u64>,
+    pub limit: Option<usize>,
+}
 
 fn require_loopback(peer: SocketAddr, headers: &HeaderMap) -> Result<(), Response> {
     if is_strict_local_request(peer, headers) {
@@ -75,6 +82,25 @@ pub async fn api_local_status(
         "downstream_status": state.downstream.server_statuses(),
         "tasks": tasks,
         "events": events,
+    }))
+    .into_response()
+}
+
+pub async fn api_local_logs(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<LogsQuery>,
+) -> Response {
+    if let Err(r) = require_loopback(peer, &headers) {
+        return r;
+    }
+    let since = query.since.unwrap_or(0);
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    let (entries, latest_seq) = state.logs.query(since, limit);
+    Json(json!({
+        "entries": entries,
+        "latest_seq": latest_seq,
     }))
     .into_response()
 }
@@ -412,6 +438,15 @@ code, pre, .mono {
 }
 
 @media (max-width: 768px) {
+  .tunnel-note-row { flex-direction: column; }
+  .btn-logs-trigger { width: 100%; min-height: 44px; }
+  .modal.modal-logs { height: 92vh; }
+  .logs-header, .logs-toolbar, .logs-footer { padding: 12px; }
+  .logs-search { max-width: none; width: 100%; min-height: 44px; }
+  .chip-btn { min-height: 44px; padding: 0 12px; }
+  .log-row { grid-template-columns: 62px 50px 1fr; gap: 6px; padding: 6px 12px; }
+  .log-seq, .log-src { display: none; }
+  .log-msg { grid-column: 1 / -1; }
   .btn { min-height: 44px; padding: 0 16px; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -1252,8 +1287,17 @@ code, pre, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-
 }
 .icon-btn:active { transform: scale(0.95); }
 .icon-btn[aria-pressed="true"] { color: var(--accent); }
-.tunnel-note {
+.tunnel-note-row {
   margin-top: 12px;
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  position: relative;
+  z-index: 1;
+}
+.tunnel-note {
+  flex: 1 1 auto;
+  min-width: 0;
   padding: 8px 12px;
   border: 1px solid transparent;
   font-family: var(--font-mono);
@@ -1265,8 +1309,22 @@ code, pre, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
   overflow-wrap: anywhere;
+  transition: border-color 140ms var(--ease-out), background 140ms var(--ease-out), color 140ms var(--ease-out);
+}
+.tunnel-note.is-processing {
+  border-color: var(--warn-line);
+  background: var(--warn-bg);
+  color: var(--fg);
+  cursor: pointer;
+}
+.tunnel-note.is-processing:hover {
+  border-color: var(--accent);
+}
+.tunnel-note.is-processing:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .tunnel-note.action {
   border-color: var(--warn-line);
@@ -1277,6 +1335,59 @@ code, pre, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-
   color: #fff;
   font-weight: 700;
   text-decoration: underline;
+}
+.tunnel-note-timer {
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.btn-logs-trigger {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 0 12px;
+  min-height: 38px;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.laca-spinner {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  flex: 0 0 auto;
+  border: 2px solid var(--line-strong);
+  border-top-color: var(--accent);
+  animation: laca-spin 0.85s linear infinite;
+}
+.btn .laca-spinner {
+  width: 9px;
+  height: 9px;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.btn.is-busy {
+  cursor: wait;
+  opacity: 0.92;
+  border-color: var(--accent);
+}
+.status-pulse {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  margin-right: 6px;
+  vertical-align: middle;
+  animation: laca-pulse 1.2s ease-in-out infinite;
+}
+@keyframes laca-spin {
+  to { transform: rotate(360deg); }
+}
+@keyframes laca-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.3; transform: scale(0.75); }
 }
 
 .hero-pin {
@@ -1743,6 +1854,199 @@ tbody td {
   gap: 10px;
 }
 
+/* Large Processing Logs Modal */
+.modal.modal-logs {
+  max-width: 1040px;
+  width: 100%;
+  height: min(82vh, 720px);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  background: var(--bg-panel);
+  border: 1px solid var(--line-strong);
+}
+.modal-logs::before,
+.modal-logs::after {
+  content: "";
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 2;
+}
+.modal-logs::before { top: -1px; left: -1px; }
+.modal-logs::after { bottom: -1px; right: -1px; }
+.logs-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  background: var(--bg-inset);
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.logs-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.logs-title-group h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-family: var(--font-mono);
+}
+.logs-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.logs-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 18px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.logs-filter-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.logs-search {
+  min-width: 190px;
+  max-width: 280px;
+  flex: 1 1 190px;
+  height: 32px;
+  padding: 0 10px;
+  background: var(--bg-inset);
+  border: 1px solid var(--line);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.logs-search:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.chip-btn {
+  height: 28px;
+  padding: 0 9px;
+  background: var(--bg-inset);
+  border: 1px solid var(--line);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+.chip-btn:hover { color: var(--fg); border-color: var(--line-strong); }
+.chip-btn[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.logs-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overflow-x: auto;
+  background: var(--bg-inset);
+  padding: 6px 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.log-row {
+  display: grid;
+  grid-template-columns: 46px 76px 56px 64px 1fr;
+  gap: 10px;
+  padding: 3px 18px;
+  border-bottom: 1px solid rgba(39, 39, 39, 0.35);
+  align-items: start;
+}
+.log-row:hover {
+  background: rgba(255, 122, 26, 0.05);
+}
+.log-seq {
+  color: var(--fg-dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  user-select: none;
+}
+.log-ts {
+  color: var(--fg-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.log-lvl {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+.log-lvl.INFO { color: var(--ok); }
+.log-lvl.WARN { color: var(--warn); }
+.log-lvl.ERROR { color: var(--err); }
+.log-lvl.DEBUG, .log-lvl.TRACE { color: var(--fg-dim); }
+.log-src {
+  font-size: 10px;
+  color: var(--fg-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.log-src.tunnel { color: var(--accent); }
+.log-msg {
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.logs-empty {
+  padding: 40px 18px;
+  text-align: center;
+  color: var(--fg-dim);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.logs-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 18px;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.logs-status-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+.logs-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 /* Toast */
 .toast {
   position: fixed;
@@ -1791,7 +2095,8 @@ tbody td {
 
 @media (prefers-reduced-motion: reduce) {
   .btn:active, .modal, .toast { transform: none !important; }
-  .btn, .modal, .modal-backdrop, .toast, .tab-btn { transition-duration: 120ms !important; }
+  .btn, .modal, .modal-backdrop, .toast, .tab-btn, .tunnel-note { transition-duration: 120ms !important; }
+  .laca-spinner, .status-pulse { animation: none !important; }
 }
 
 .hidden { display: none !important; }
@@ -1819,6 +2124,15 @@ tbody td {
 }
 
 @media (max-width: 768px) {
+  .tunnel-note-row { flex-direction: column; }
+  .btn-logs-trigger { width: 100%; min-height: 44px; }
+  .modal.modal-logs { height: 92vh; }
+  .logs-header, .logs-toolbar, .logs-footer { padding: 12px; }
+  .logs-search { max-width: none; width: 100%; min-height: 44px; }
+  .chip-btn { min-height: 44px; padding: 0 12px; }
+  .log-row { grid-template-columns: 62px 50px 1fr; gap: 6px; padding: 6px 12px; }
+  .log-seq, .log-src { display: none; }
+  .log-msg { grid-column: 1 / -1; }
   .topbar-inner { padding: 0 16px; min-height: 62px; }
   .top-meta { display: none; }
   .wrap { padding: 16px 16px 40px; }
@@ -1895,7 +2209,13 @@ tbody td {
           <button class="btn btn-primary" type="button" id="btn-copy-url">Copy URL</button>
         </div>
       </div>
-      <div id="tunnel-action" class="tunnel-note"></div>
+      <div class="tunnel-note-row">
+        <div id="tunnel-action" class="tunnel-note">
+          <span id="tunnel-note-text">Waiting for tunnel status...</span>
+          <span id="tunnel-note-timer" class="tunnel-note-timer"></span>
+        </div>
+        <button class="btn btn-logs-trigger" type="button" id="btn-view-logs-hero">View Logs</button>
+      </div>
     </div>
 
     <div class="hero-pin">
@@ -1986,6 +2306,7 @@ tbody td {
       <div class="panel-toolbar">
         <span class="panel-toolbar-note" id="events-note">Polling /api/local/status every 3s</span>
         <div class="panel-actions">
+          <button class="btn" type="button" id="btn-view-logs-events">View Logs</button>
           <button class="btn" type="button" id="btn-refresh-now">Refresh Now</button>
         </div>
       </div>
@@ -2178,6 +2499,48 @@ tbody td {
   </div>
 </div>
 
+<div id="logs-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="logs-title">
+  <div class="modal modal-logs">
+    <div class="logs-header">
+      <div class="logs-title-group">
+        <h2 id="logs-title">Processing Logs</h2>
+        <span id="logs-modal-badge" class="tag">idle</span>
+        <span id="logs-modal-timer" class="tunnel-note-timer"></span>
+      </div>
+      <div class="logs-header-actions">
+        <button class="btn" type="button" id="btn-logs-reveal" aria-pressed="false" title="Show URLs and secrets in logs">Show Secrets</button>
+        <button class="btn" type="button" id="btn-logs-close">Close</button>
+      </div>
+    </div>
+    <div class="logs-toolbar">
+      <div class="logs-filter-group" role="group" aria-label="Filter logs by level">
+        <button class="chip-btn" type="button" data-log-level="ALL" aria-pressed="true">All</button>
+        <button class="chip-btn" type="button" data-log-level="INFO" aria-pressed="false">Info</button>
+        <button class="chip-btn" type="button" data-log-level="WARN" aria-pressed="false">Warn</button>
+        <button class="chip-btn" type="button" data-log-level="ERROR" aria-pressed="false">Error</button>
+      </div>
+      <div class="logs-filter-group" role="group" aria-label="Filter logs by source">
+        <button class="chip-btn" type="button" data-log-source="ALL" aria-pressed="true">All Src</button>
+        <button class="chip-btn" type="button" data-log-source="tunnel" aria-pressed="false">Tunnel</button>
+        <button class="chip-btn" type="button" data-log-source="server" aria-pressed="false">Server</button>
+      </div>
+      <label for="logs-search" class="sr-only">Filter log messages</label>
+      <input id="logs-search" class="logs-search" type="search" placeholder="Filter log output..." autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="search" />
+    </div>
+    <div id="logs-body" class="logs-body" role="log" aria-live="polite" aria-relevant="additions">
+      <div class="logs-empty">Waiting for log entries...</div>
+    </div>
+    <div class="logs-footer">
+      <span id="logs-status-meta" class="logs-status-meta">0 lines</span>
+      <div class="logs-footer-actions">
+        <button class="chip-btn" type="button" id="btn-logs-autoscroll" aria-pressed="true">Auto-scroll: On</button>
+        <button class="btn" type="button" id="btn-logs-clear">Clear View</button>
+        <button class="btn btn-primary" type="button" id="btn-logs-copy">Copy Logs</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -2194,8 +2557,89 @@ let currentPin = '';
 let urlRevealed = false;
 let pinRevealed = false;
 let lastTunnelDetail = '';
+let lastTunnelState = '';
+let lastTunnelProvider = 'none';
+let tunnelPhaseStartedMs = 0;
+let lastTunnelPhaseKey = '';
+const activeBtnTimers = new Map();
 const copyTimers = new WeakMap();
 const numFmt = new Intl.NumberFormat();
+
+const PROCESSING_STATES = new Set(['bootstrapping', 'installing', 'needs_login', 'needs_funnel_enable', 'starting', 'reconnecting']);
+function isTunnelProcessing(st) {
+  return PROCESSING_STATES.has(String(st || '').toLowerCase());
+}
+function fmtElapsed(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  if (total < 60) return total + 's';
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  if (mins < 60) return mins + 'm ' + String(secs).padStart(2, '0') + 's';
+  const hrs = Math.floor(mins / 60);
+  return hrs + 'h ' + String(mins % 60).padStart(2, '0') + 'm';
+}
+function redactLogText(text, reveal) {
+  let out = String(text == null ? '' : text);
+  if (reveal) return out;
+  out = out.replace(/https?:\/\/\S+/gi, '[hidden]');
+  if (currentPin && currentPin.length >= 4) {
+    out = out.split(currentPin).join('••••••');
+  }
+  return out;
+}
+function renderTunnelNote() {
+  const act = document.getElementById('tunnel-action');
+  const textEl = document.getElementById('tunnel-note-text');
+  const timerEl = document.getElementById('tunnel-note-timer');
+  const badge = document.getElementById('tunnel-badge');
+  const modalBadge = document.getElementById('logs-modal-badge');
+  const modalTimer = document.getElementById('logs-modal-timer');
+  const processing = isTunnelProcessing(lastTunnelState);
+  const elapsedStr = (processing && tunnelPhaseStartedMs > 0) ? '(' + fmtElapsed(Date.now() - tunnelPhaseStartedMs) + ')' : '';
+
+  const badgeTxt = `${lastTunnelProvider}: ${lastTunnelState || 'unknown'}`;
+  const badgeCls = 'tag ' + (lastTunnelState === 'running' ? 'ok' : (String(lastTunnelState).startsWith('needs_') || processing ? 'warn' : (lastTunnelState === 'error' ? 'err' : '')));
+  if (badge) {
+    badge.className = badgeCls;
+    badge.title = badgeTxt;
+    badge.innerHTML = (processing ? '<span class="status-pulse" aria-hidden="true"></span>' : '') + esc(badgeTxt);
+  }
+  if (modalBadge) {
+    modalBadge.className = badgeCls;
+    modalBadge.innerHTML = (processing ? '<span class="status-pulse" aria-hidden="true"></span>' : '') + esc(badgeTxt);
+  }
+  if (modalTimer) {
+    modalTimer.textContent = elapsedStr;
+  }
+
+  if (!act || act.classList.contains('action')) {
+    if (timerEl) timerEl.textContent = elapsedStr;
+    return;
+  }
+  const safeText = redactLogText(lastTunnelDetail || 'Waiting for tunnel status...', urlRevealed);
+  if (processing) {
+    act.className = 'tunnel-note is-processing';
+    act.setAttribute('role', 'button');
+    act.setAttribute('tabindex', '0');
+    act.setAttribute('title', 'Click to view live processing logs');
+    const existingSpin = act.querySelector('.laca-spinner');
+    if (!existingSpin) {
+      const sp = document.createElement('span');
+      sp.className = 'laca-spinner';
+      sp.setAttribute('aria-hidden', 'true');
+      act.prepend(sp);
+    }
+  } else {
+    act.className = 'tunnel-note';
+    act.removeAttribute('role');
+    act.removeAttribute('tabindex');
+    act.removeAttribute('title');
+    const existingSpin = act.querySelector('.laca-spinner');
+    if (existingSpin) existingSpin.remove();
+  }
+  if (textEl) textEl.textContent = safeText;
+  if (timerEl) timerEl.textContent = elapsedStr;
+}
 
 const EYE_SHOW_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
 const EYE_HIDE_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a21.8 21.8 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a21.8 21.8 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="2" y1="2" x2="22" y2="22"/></svg>';
@@ -2237,12 +2681,7 @@ function renderSecrets() {
     pinBtn.innerHTML = EYE_SHOW_SVG;
   }
 
-  const act = document.getElementById('tunnel-action');
-  if (act && !act.classList.contains('action')) {
-    act.textContent = urlRevealed
-      ? lastTunnelDetail
-      : lastTunnelDetail.replace(/https?:\/\/\S+/gi, '[hidden]');
-  }
+  renderTunnelNote();
 }
 
 function fmtNum(v) {
@@ -2359,7 +2798,23 @@ async function copyRaw(val, label, btn) {
 }
 
 async function postAction(url, okMsg, btn) {
-  if (btn) btn.disabled = true;
+  let origHtml = '';
+  let startedAt = Date.now();
+  if (btn) {
+    origHtml = btn.innerHTML;
+    if (!btn.dataset.busyLabel) {
+      const base = (btn.textContent || 'Working').trim();
+      btn.dataset.busyLabel = base;
+    }
+    btn.disabled = true;
+    btn.classList.add('is-busy');
+    const updateBtn = () => {
+      const secs = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+      btn.innerHTML = '<span class="laca-spinner" aria-hidden="true"></span>' + esc(btn.dataset.busyLabel) + '... (' + secs + 's)';
+    };
+    updateBtn();
+    activeBtnTimers.set(btn, updateBtn);
+  }
   try {
     const r = await fetch(url, { method: 'POST' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -2368,7 +2823,12 @@ async function postAction(url, okMsg, btn) {
   } catch (err) {
     showToast('Action failed: ' + err.message, true);
   } finally {
-    if (btn) btn.disabled = false;
+    if (btn) {
+      activeBtnTimers.delete(btn);
+      btn.classList.remove('is-busy');
+      btn.disabled = false;
+      btn.innerHTML = origHtml;
+    }
   }
 }
 
@@ -2559,11 +3019,17 @@ async function loadStatus() {
     srv.title = d.server_name || 'laca';
 
     const t = d.tunnel || { provider: 'none', state: 'unknown' };
-    const badge = document.getElementById('tunnel-badge');
-    const badgeTxt = `${t.provider}: ${t.state}`;
-    badge.textContent = badgeTxt;
-    badge.title = badgeTxt;
-    badge.className = 'tag ' + (t.state === 'running' ? 'ok' : (String(t.state).startsWith('needs_') ? 'warn' : (t.state === 'error' ? 'err' : '')));
+    lastTunnelProvider = t.provider || 'none';
+    lastTunnelState = t.state || 'unknown';
+    lastTunnelDetail = t.detail || '';
+    const phaseKey = lastTunnelProvider + '|' + lastTunnelState + '|' + lastTunnelDetail;
+    if (t.phase_started_at) {
+      const parsed = Date.parse(t.phase_started_at);
+      if (!Number.isNaN(parsed)) tunnelPhaseStartedMs = parsed;
+    } else if (phaseKey !== lastTunnelPhaseKey) {
+      tunnelPhaseStartedMs = Date.now();
+    }
+    lastTunnelPhaseKey = phaseKey;
 
     const isPublic = Boolean(t.mcp_url && t.state === 'running');
     document.getElementById('endpoint-kind').textContent = isPublic ? 'PUBLIC HTTPS TUNNEL' : 'LOCAL ONLY';
@@ -2579,18 +3045,22 @@ async function loadStatus() {
     const act = document.getElementById('tunnel-action');
     const authHref = t.auth_url ? safeHref(t.auth_url) : '';
     const funnelHref = t.funnel_enable_url ? safeHref(t.funnel_enable_url) : '';
-    lastTunnelDetail = t.detail || '';
     if (authHref) {
       act.className = 'tunnel-note action';
-      act.innerHTML = `Action required: <a href="${esc(authHref)}" target="_blank" rel="noreferrer">Sign in to Tailscale</a>`;
+      act.removeAttribute('role');
+      act.removeAttribute('tabindex');
+      act.innerHTML = `<span class="laca-spinner" aria-hidden="true"></span><span id="tunnel-note-text">Action required: <a href="${esc(authHref)}" target="_blank" rel="noreferrer">Sign in to Tailscale</a></span><span id="tunnel-note-timer" class="tunnel-note-timer"></span>`;
     } else if (funnelHref) {
       act.className = 'tunnel-note action';
-      act.innerHTML = `Action required: <a href="${esc(funnelHref)}" target="_blank" rel="noreferrer">Enable Tailscale Funnel</a>`;
+      act.removeAttribute('role');
+      act.removeAttribute('tabindex');
+      act.innerHTML = `<span class="laca-spinner" aria-hidden="true"></span><span id="tunnel-note-text">Action required: <a href="${esc(funnelHref)}" target="_blank" rel="noreferrer">Enable Tailscale Funnel</a></span><span id="tunnel-note-timer" class="tunnel-note-timer"></span>`;
     } else {
-      act.className = 'tunnel-note';
-      act.textContent = urlRevealed
-        ? lastTunnelDetail
-        : lastTunnelDetail.replace(/https?:\/\/\S+/gi, '[hidden]');
+      if (act.classList.contains('action')) {
+        act.className = 'tunnel-note';
+        act.innerHTML = '<span id="tunnel-note-text"></span><span id="tunnel-note-timer" class="tunnel-note-timer"></span>';
+      }
+      renderTunnelNote();
     }
 
     // KPI strip
@@ -2692,6 +3162,10 @@ document.getElementById('btn-inspect-copy').addEventListener('click', (e) => cop
 inspectModal.addEventListener('click', (e) => { if (e.target === inspectModal) closeInspect(); });
 
 document.addEventListener('keydown', (e) => {
+  if (logsModal.classList.contains('open')) {
+    if (e.key === 'Escape') { closeLogsModal(); return; }
+    return;
+  }
   if (inspectModal.classList.contains('open')) {
     if (e.key === 'Escape') { closeInspect(); return; }
     if (e.key === 'Tab') {
@@ -2716,6 +3190,199 @@ document.getElementById('btn-revoke-confirm').addEventListener('click', async (e
   closeModal();
   await postAction('/api/local/revoke-all', 'All tokens revoked and PIN rotated.', btn);
 });
+
+// Processing Logs Modal
+const logsModal = document.getElementById('logs-modal');
+const logsBody = document.getElementById('logs-body');
+const logsSearch = document.getElementById('logs-search');
+const logsMeta = document.getElementById('logs-status-meta');
+const logsAutoBtn = document.getElementById('btn-logs-autoscroll');
+const logsRevealBtn = document.getElementById('btn-logs-reveal');
+let logsPollTimer = null;
+let logsAll = [];
+let logsLatestSeq = 0;
+let logsClearedSeq = 0;
+let logsLevelFilter = 'ALL';
+let logsSourceFilter = 'ALL';
+let logsAutoScroll = true;
+let logsRevealed = false;
+let logsLastFocus = null;
+
+function filteredLogs() {
+  const q = (logsSearch.value || '').trim().toLowerCase();
+  return logsAll.filter((e) => {
+    if (e.seq <= logsClearedSeq) return false;
+    if (logsLevelFilter !== 'ALL' && e.level !== logsLevelFilter) return false;
+    if (logsSourceFilter !== 'ALL' && e.source !== logsSourceFilter) return false;
+    if (q) {
+      const msg = redactLogText(e.message, logsRevealed).toLowerCase();
+      if (!msg.includes(q) && !String(e.source).toLowerCase().includes(q) && !String(e.level).toLowerCase().includes(q)) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+function renderLogs() {
+  const rows = filteredLogs();
+  const visibleCount = rows.length;
+  const totalCount = logsAll.filter((e) => e.seq > logsClearedSeq).length;
+  logsMeta.textContent = visibleCount === totalCount
+    ? fmtNum(visibleCount) + (visibleCount === 1 ? ' line' : ' lines')
+    : fmtNum(visibleCount) + ' / ' + fmtNum(totalCount) + ' lines';
+
+  if (rows.length === 0) {
+    logsBody.innerHTML = '<div class="logs-empty">' + (totalCount === 0 ? 'No log entries captured yet.' : 'No log entries match the active filters.') + '</div>';
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const e of rows) {
+    const row = document.createElement('div');
+    row.className = 'log-row';
+    const seq = document.createElement('span');
+    seq.className = 'log-seq';
+    seq.textContent = e.seq;
+    const ts = document.createElement('span');
+    ts.className = 'log-ts';
+    ts.textContent = fmtTime(e.timestamp);
+    const lvl = document.createElement('span');
+    lvl.className = 'log-lvl ' + esc(e.level || 'INFO');
+    lvl.textContent = e.level || 'INFO';
+    const src = document.createElement('span');
+    src.className = 'log-src ' + (e.source === 'tunnel' ? 'tunnel' : '');
+    src.textContent = e.source || 'server';
+    const msg = document.createElement('span');
+    msg.className = 'log-msg';
+    msg.textContent = redactLogText(e.message, logsRevealed);
+    row.append(seq, ts, lvl, src, msg);
+    frag.appendChild(row);
+  }
+  logsBody.innerHTML = '';
+  logsBody.appendChild(frag);
+  if (logsAutoScroll) {
+    logsBody.scrollTop = logsBody.scrollHeight;
+  }
+}
+
+async function fetchLogs() {
+  try {
+    const url = '/api/local/logs?since=' + logsLatestSeq + '&limit=200';
+    const r = await fetch(url);
+    if (!r.ok) return;
+    const data = await r.json();
+    const incoming = Array.isArray(data.entries) ? data.entries : [];
+    if (typeof data.latest_seq === 'number' && data.latest_seq > logsLatestSeq) {
+      logsLatestSeq = data.latest_seq;
+    }
+    if (incoming.length > 0) {
+      for (const item of incoming) {
+        logsAll.push(item);
+      }
+      if (logsAll.length > 1000) {
+        logsAll = logsAll.slice(logsAll.length - 1000);
+      }
+      renderLogs();
+    } else if (logsAll.length === 0) {
+      renderLogs();
+    }
+  } catch (_) {}
+}
+
+function openLogsModal() {
+  logsLastFocus = document.activeElement;
+  document.body.style.overflow = 'hidden';
+  logsModal.classList.add('open');
+  renderTunnelNote();
+  fetchLogs();
+  if (!logsPollTimer) {
+    logsPollTimer = setInterval(fetchLogs, 1000);
+  }
+  document.getElementById('btn-logs-close').focus();
+}
+
+function closeLogsModal() {
+  logsModal.classList.remove('open');
+  document.body.style.overflow = '';
+  if (logsPollTimer) {
+    clearInterval(logsPollTimer);
+    logsPollTimer = null;
+  }
+  if (logsLastFocus && typeof logsLastFocus.focus === 'function') {
+    logsLastFocus.focus();
+  }
+}
+
+document.getElementById('btn-view-logs-hero').addEventListener('click', openLogsModal);
+document.getElementById('btn-view-logs-events').addEventListener('click', openLogsModal);
+document.getElementById('btn-logs-close').addEventListener('click', closeLogsModal);
+logsModal.addEventListener('click', (e) => { if (e.target === logsModal) closeLogsModal(); });
+document.getElementById('tunnel-action').addEventListener('click', (e) => {
+  if (e.target.closest('a')) return;
+  if (isTunnelProcessing(lastTunnelState)) openLogsModal();
+});
+document.getElementById('tunnel-action').addEventListener('keydown', (e) => {
+  if ((e.key === 'Enter' || e.key === ' ') && isTunnelProcessing(lastTunnelState)) {
+    e.preventDefault();
+    openLogsModal();
+  }
+});
+logsSearch.addEventListener('input', renderLogs);
+document.querySelectorAll('[data-log-level]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    logsLevelFilter = btn.dataset.logLevel;
+    document.querySelectorAll('[data-log-level]').forEach((b) => b.setAttribute('aria-pressed', b === btn ? 'true' : 'false'));
+    renderLogs();
+  });
+});
+document.querySelectorAll('[data-log-source]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    logsSourceFilter = btn.dataset.logSource;
+    document.querySelectorAll('[data-log-source]').forEach((b) => b.setAttribute('aria-pressed', b === btn ? 'true' : 'false'));
+    renderLogs();
+  });
+});
+logsAutoBtn.addEventListener('click', () => {
+  logsAutoScroll = !logsAutoScroll;
+  logsAutoBtn.setAttribute('aria-pressed', logsAutoScroll ? 'true' : 'false');
+  logsAutoBtn.textContent = logsAutoScroll ? 'Auto-scroll: On' : 'Auto-scroll: Off';
+  if (logsAutoScroll) logsBody.scrollTop = logsBody.scrollHeight;
+});
+logsBody.addEventListener('scroll', () => {
+  const nearBottom = logsBody.scrollHeight - logsBody.scrollTop - logsBody.clientHeight < 28;
+  if (!nearBottom && logsAutoScroll) {
+    logsAutoScroll = false;
+    logsAutoBtn.setAttribute('aria-pressed', 'false');
+    logsAutoBtn.textContent = 'Auto-scroll: Off';
+  }
+});
+logsRevealBtn.addEventListener('click', () => {
+  logsRevealed = !logsRevealed;
+  logsRevealBtn.setAttribute('aria-pressed', logsRevealed ? 'true' : 'false');
+  logsRevealBtn.textContent = logsRevealed ? 'Hide Secrets' : 'Show Secrets';
+  renderLogs();
+});
+document.getElementById('btn-logs-clear').addEventListener('click', () => {
+  logsClearedSeq = logsLatestSeq;
+  renderLogs();
+});
+document.getElementById('btn-logs-copy').addEventListener('click', (e) => {
+  const text = filteredLogs()
+    .map((row) => `[${fmtTime(row.timestamp)}] [${row.level}] [${row.source}] ${redactLogText(row.message, logsRevealed)}`)
+    .join('\n');
+  if (!text) {
+    showToast('No visible logs to copy.', true);
+    return;
+  }
+  copyRaw(text, 'Logs', e.currentTarget);
+});
+
+// Live 1s elapsed timer tick for tunnel processing & active action buttons
+setInterval(() => {
+  if (isTunnelProcessing(lastTunnelState)) renderTunnelNote();
+  activeBtnTimers.forEach((fn) => fn());
+}, 1000);
 
 loadStatus();
 setInterval(loadStatus, 3000);

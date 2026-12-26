@@ -2,7 +2,7 @@ use crate::state::AppState;
 use crate::tunnel::update_tunnel_status;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -21,7 +21,7 @@ pub async fn start_cloudflared(state: Arc<AppState>) -> Result<()> {
         s.detail = Some("Preparing cloudflared binary...".into());
     });
 
-    let bin = ensure_cloudflared_binary(&state.data_dir).await?;
+    let bin = ensure_cloudflared_binary(&state).await?;
     let token = cfg.tunnel.cloudflared_token.clone();
 
     let (url_tx, url_rx) = tokio::sync::oneshot::channel::<String>();
@@ -31,6 +31,11 @@ pub async fn start_cloudflared(state: Arc<AppState>) -> Result<()> {
     tokio::spawn(async move {
         let re = Regex::new(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com").unwrap();
         loop {
+            state_bg.log(
+                "INFO",
+                "tunnel",
+                "Starting cloudflared tunnel process (HTTP/2 transport)",
+            );
             let mut cmd = Command::new(&bin);
             cmd.env("TUNNEL_TRANSPORT_PROTOCOL", "http2")
                 .stdin(Stdio::null())
@@ -66,6 +71,14 @@ pub async fn start_cloudflared(state: Arc<AppState>) -> Result<()> {
             if let Some(stderr) = child.stderr.take() {
                 let mut reader = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
+                    let level = if line.contains(" ERR ") || line.contains("error") {
+                        "ERROR"
+                    } else if line.contains(" WRN ") || line.contains("warn") {
+                        "WARN"
+                    } else {
+                        "INFO"
+                    };
+                    state_bg.log(level, "tunnel", format!("cloudflared: {line}"));
                     if let Some(m) = re.find(&line) {
                         let pub_url = m.as_str().to_string();
                         update_tunnel_status(&state_bg, |s| {
@@ -81,7 +94,12 @@ pub async fn start_cloudflared(state: Arc<AppState>) -> Result<()> {
                     }
                 }
             }
-            let _ = child.wait().await;
+            let status = child.wait().await;
+            state_bg.log(
+                "WARN",
+                "tunnel",
+                format!("cloudflared exited ({status:?}); retrying in 3s"),
+            );
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         }
     });
@@ -97,8 +115,10 @@ pub async fn start_cloudflared(state: Arc<AppState>) -> Result<()> {
     Ok(())
 }
 
-async fn ensure_cloudflared_binary(data_dir: &Path) -> Result<PathBuf> {
+async fn ensure_cloudflared_binary(state: &AppState) -> Result<PathBuf> {
+    let data_dir = &state.data_dir;
     if let Some(existing) = find_on_path() {
+        state.log("INFO", "tunnel", "Using existing cloudflared binary from PATH");
         return Ok(existing);
     }
     let bin_dir = data_dir.join("bin");
@@ -110,6 +130,7 @@ async fn ensure_cloudflared_binary(data_dir: &Path) -> Result<PathBuf> {
     };
     let dst = bin_dir.join(bin_name);
     if dst.is_file() && dst.metadata().map(|m| m.len() > 1_000_000).unwrap_or(false) {
+        state.log("INFO", "tunnel", "Using cached cloudflared binary");
         return Ok(dst);
     }
 
@@ -126,6 +147,11 @@ async fn ensure_cloudflared_binary(data_dir: &Path) -> Result<PathBuf> {
     let url = format!(
         "https://github.com/cloudflare/cloudflared/releases/latest/download/{asset}"
     );
+    state.log(
+        "INFO",
+        "tunnel",
+        format!("Downloading cloudflared asset {asset} from GitHub releases"),
+    );
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .build()?;
@@ -137,11 +163,18 @@ async fn ensure_cloudflared_binary(data_dir: &Path) -> Result<PathBuf> {
         .bytes()
         .await?;
 
+    state.log(
+        "INFO",
+        "tunnel",
+        format!("Downloaded {asset} ({:.1} MB)", bytes.len() as f64 / 1_048_576.0),
+    );
+
     if bytes.len() < 1_000_000 {
         bail!("downloaded cloudflared artifact too small ({} bytes)", bytes.len());
     }
 
     if asset.ends_with(".tgz") {
+        state.log("INFO", "tunnel", "Extracting cloudflared archive");
         let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
         let mut archive = tar::Archive::new(gz);
         for entry in archive.entries()? {
@@ -160,6 +193,7 @@ async fn ensure_cloudflared_binary(data_dir: &Path) -> Result<PathBuf> {
         if !valid_magic {
             bail!("downloaded cloudflared failed executable magic-byte check");
         }
+        state.log("INFO", "tunnel", "Verified cloudflared executable magic bytes");
         std::fs::write(&dst, &bytes)?;
     }
 
@@ -169,6 +203,7 @@ async fn ensure_cloudflared_binary(data_dir: &Path) -> Result<PathBuf> {
         let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
     }
 
+    state.log("INFO", "tunnel", "cloudflared binary is ready");
     Ok(dst)
 }
 
