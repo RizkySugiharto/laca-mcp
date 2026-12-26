@@ -1,6 +1,6 @@
 # `laca` Documentation
 
-Complete user, operator, and maintainer documentation for **LACA** (`local-agentic-coding-assistant-mcp`), a single-binary Rust MCP server connecting **Gemini Web**, **ChatGPT Web**, and **Claude Web** (plus local MCP clients) to your machine with automated Tailscale Funnel tunneling, built-in OAuth 2.1, Tree-sitter RepoMap + hybrid RAG, local Skills, and a 13-tool hybrid batch harness.
+Complete user, operator, and maintainer documentation for **LACA** (`local-agentic-coding-assistant-mcp`), a single-binary Rust MCP server connecting **Gemini Web**, **ChatGPT Web**, **Claude Web**, and **Grok Web** (plus local MCP clients) to your machine with automated Tailscale Funnel tunneling, built-in OAuth 2.1, Tree-sitter RepoMap + hybrid RAG, local Skills, and a 13-tool hybrid batch harness.
 
 ---
 
@@ -12,6 +12,7 @@ Complete user, operator, and maintainer documentation for **LACA** (`local-agent
 | Link `laca` to **Gemini Web** (`gemini.google.com/devmode` or Connected Apps) | [Gemini Web Setup Guide](gemini-web-setup.md) |
 | Link `laca` to **ChatGPT Web** (`chatgpt.com/plugins`) | [ChatGPT Web Setup Guide](chatgpt-web-setup.md) |
 | Link `laca` to **Claude Web** (`claude.ai/plugins`) | [Claude Web Setup Guide](claude-web-setup.md) |
+| Link `laca` to **Grok Web** (`grok.com` -> Settings -> Connect Apps) | [Grok Web Setup Guide](grok-web-setup.md) |
 | Look up every parameter, limit, and safety annotation for all 13 tools | [13-Tool Harness Reference](tools-reference.md) |
 | Configure `config.toml`, CLI flags, environment variables, or OS autostart | [Configuration & CLI Reference](configuration.md) |
 | Fix connection errors (`1005`, `1178`, `1280`), tunnel issues, or tool errors | [Troubleshooting](troubleshooting.md) |

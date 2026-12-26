@@ -10,12 +10,14 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Built-in exact OAuth redirect URIs (ChatGPT Web and Claude Web callbacks).
+/// Built-in exact OAuth redirect URIs (ChatGPT Web, Claude Web, and Grok Web callbacks).
 const ALLOWED_REDIRECT_EXACT: &[&str] = &[
     "https://chatgpt.com/connector_platform_oauth_redirect",
     "https://platform.openai.com/apps-manage/oauth",
     "https://claude.ai/api/mcp/auth_callback",
     "https://claude.com/api/mcp/auth_callback",
+    "https://grok.com/connectors-oauth-exchange-code/",
+    "https://grok.com/connectors-oauth-exchange-code",
 ];
 
 /// Built-in OAuth redirect URL prefixes (Google Account Linking, ChatGPT Web per-connector callbacks, and local loopback).
@@ -41,6 +43,8 @@ const STATIC_CLIENT_DEFAULT_REDIRECTS: &[&str] = &[
     "https://platform.openai.com/apps-manage/oauth",
     "https://claude.ai/api/mcp/auth_callback",
     "https://claude.com/api/mcp/auth_callback",
+    "https://grok.com/connectors-oauth-exchange-code/",
+    "https://grok.com/connectors-oauth-exchange-code",
     "http://127.0.0.1:",
 ];
 
@@ -91,7 +95,7 @@ struct OAuthDiskState {
 }
 
 /// Built-in OAuth 2.1 + PKCE (S256) + Dynamic Client Registration (RFC 7591) server
-/// supporting remote MCP clients (Gemini Web, ChatGPT Web, Claude Web) with non-rotating persistent refresh tokens.
+/// supporting remote MCP clients (Gemini Web, ChatGPT Web, Claude Web, Grok Web) with non-rotating persistent refresh tokens.
 pub struct OAuthStore {
     path: PathBuf,
     state: RwLock<OAuthDiskState>,
@@ -279,7 +283,9 @@ impl OAuthStore {
         let matches_registered = client.redirect_uris.iter().any(|reg| {
             reg == redirect_uri
                 || (client.client_id == "laca-static-client"
-                    && matches_redirect_rule(redirect_uri, reg))
+                    && ((ALLOWED_REDIRECT_EXACT.contains(&reg.as_str())
+                        && matches_exact_redirect(redirect_uri, reg))
+                        || matches_redirect_rule(redirect_uri, reg)))
         });
         if !matches_registered {
             bail!(
@@ -574,8 +580,10 @@ pub fn is_allowed_redirect_uri(uri: &str) -> bool {
 pub fn is_allowed_redirect_uri_with_extras(uri: &str, extras: &[String]) -> bool {
     if ALLOWED_REDIRECT_EXACT
         .iter()
-        .chain(ALLOWED_REDIRECT_PREFIXES.iter())
-        .any(|rule| matches_redirect_rule(uri, rule))
+        .any(|rule| matches_exact_redirect(uri, rule))
+        || ALLOWED_REDIRECT_PREFIXES
+            .iter()
+            .any(|rule| matches_redirect_rule(uri, rule))
     {
         return true;
     }
@@ -644,6 +652,23 @@ fn has_unsafe_path_tokens(raw: &str) -> bool {
         None => return false,
     };
     path.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+fn matches_exact_redirect(uri: &str, rule: &str) -> bool {
+    if uri.is_empty() || uri.chars().any(char::is_whitespace) || has_unsafe_path_tokens(uri) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return false;
+    };
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    uri == rule
 }
 
 fn matches_redirect_rule(uri: &str, rule: &str) -> bool {
@@ -963,6 +988,76 @@ mod tests {
                 )
                 .is_err()
         );
+        assert!(
+            store
+                .validate_authorize_request(
+                    "laca-static-client",
+                    "https://grok.com/connectors-oauth-exchange-code/",
+                )
+                .is_ok()
+        );
+        assert!(
+            store
+                .validate_authorize_request(
+                    "laca-static-client",
+                    "https://grok.com/connectors-oauth-exchange-code",
+                )
+                .is_ok()
+        );
+        assert!(
+            store
+                .validate_authorize_request(
+                    "laca-static-client",
+                    "https://grok.com/connectors-oauth-exchange-code/extra",
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .validate_authorize_request(
+                    "laca-static-client",
+                    "https://grok.com/connectors-oauth-exchange-code/?x=1",
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .validate_authorize_request(
+                    "laca-static-client",
+                    "https://grok.com/connectors-oauth-exchange-code.evil",
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .validate_authorize_request(
+                    "laca-static-client",
+                    "https://user@grok.com/connectors-oauth-exchange-code/",
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn grok_oauth_redirect_exact_match_handles_trailing_slash() {
+        assert!(is_allowed_redirect_uri(
+            "https://grok.com/connectors-oauth-exchange-code/"
+        ));
+        assert!(is_allowed_redirect_uri(
+            "https://grok.com/connectors-oauth-exchange-code"
+        ));
+        assert!(!is_allowed_redirect_uri(
+            "https://grok.com/connectors-oauth-exchange-code/evil"
+        ));
+        assert!(!is_allowed_redirect_uri(
+            "https://grok.com/connectors-oauth-exchange-code/../evil"
+        ));
+        assert!(!is_allowed_redirect_uri(
+            "http://grok.com/connectors-oauth-exchange-code/"
+        ));
+        assert!(!is_allowed_redirect_uri(
+            "https://grok.com.evil.com/connectors-oauth-exchange-code/"
+        ));
     }
 
     #[test]

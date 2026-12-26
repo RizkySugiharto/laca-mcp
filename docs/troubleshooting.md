@@ -65,7 +65,7 @@ Symptom-first diagnostics for Gemini Web, ChatGPT Web, and Claude Web connection
 - **Fix**: Check the current 6-digit PIN via `laca status` or `http://127.0.0.1:3789/`.
 
 ### "redirect_uri is not in the allowed OAuth redirect list" (ChatGPT `"Some app settings were rejected"` / Claude `"Couldn't register with ... sign-in service"`)
-- **Cause**: Either you are running an older `laca` build that did not allowlist ChatGPT Web (`https://chatgpt.com/connector/oauth/*`, `https://chatgpt.com/connector_platform_oauth_redirect`, `https://platform.openai.com/apps-manage/oauth`) or Claude Web (`https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`), or another MCP client passed a redirect URI outside the built-in allowlist.
+- **Cause**: Either you are running an older `laca` build that did not allowlist ChatGPT Web (`https://chatgpt.com/connector/oauth/*`, `https://chatgpt.com/connector_platform_oauth_redirect`, `https://platform.openai.com/apps-manage/oauth`), Claude Web (`https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`), or Grok Web (`https://grok.com/connectors-oauth-exchange-code/`, `https://grok.com/connectors-oauth-exchange-code`), or another MCP client passed a redirect URI outside the built-in allowlist.
 - **Fix**:
   1. Rebuild/upgrade to the latest `laca` and restart the server (missing defaults on `laca-static-client` are backfilled automatically on startup without rotating secrets or tokens).
   2. For custom HTTPS MCP clients, add the exact URL or non-root HTTPS prefix (ending with `/`) under `security.extra_oauth_redirect_prefixes` in `config.toml`. Wildcards, bare origins, credentials, queries, fragments, and traversal segments are rejected.
