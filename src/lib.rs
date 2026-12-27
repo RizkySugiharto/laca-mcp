@@ -4,6 +4,7 @@ pub mod config;
 pub mod mcp;
 pub mod oauth;
 pub mod rag;
+pub mod recommendations;
 pub mod security;
 pub mod skills;
 pub mod state;

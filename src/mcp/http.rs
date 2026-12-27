@@ -1,7 +1,7 @@
 use crate::mcp::{JsonRpcRequest, JsonRpcResponse, LATEST_PROTOCOL_VERSION, dispatch_rpc};
 use crate::oauth::{DcrRequest, OAuthStore, TokenRequest};
 use crate::security::is_strict_local_request;
-use crate::state::AppState;
+use crate::state::{AppState, AuditEventDetail, AuditEventPayload};
 use crate::ui;
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -69,13 +69,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Loopback-only Admin UI & Local Control API
         .route("/", get(ui::dashboard_page))
         .route("/api/local/status", get(ui::api_local_status))
+        .route("/api/local/events/{id}", get(ui::api_local_event_detail))
         .route("/api/local/logs", get(ui::api_local_logs))
         .route("/api/local/refresh-skills", post(ui::api_refresh_skills))
         .route(
             "/api/local/downstream/refresh",
             post(ui::api_refresh_downstream),
         )
+        .route(
+            "/api/local/downstream/action",
+            post(ui::api_downstream_action),
+        )
         .route("/api/local/rotate-pin", post(ui::api_rotate_pin))
+        .route("/api/local/oauth/revoke-client", post(ui::api_revoke_client))
         .route("/api/local/revoke-all", post(ui::api_revoke_all))
         .route("/api/local/scopes", post(ui::api_manage_scopes))
         .route("/api/local/fs/roots", get(ui::api_fs_roots))
@@ -132,17 +138,41 @@ async fn oauth_register(
         .clone();
     match state.oauth.register_client_with_extras(req, &extras) {
         Ok(resp) => {
-            state.record_event(
+            state.record_event_with_detail(
                 "oauth.dcr",
                 format!("registered client {} ({})", resp.client_name, resp.client_id),
                 None,
                 None,
                 false,
+                Some(AuditEventDetail {
+                    method: Some("POST /oauth/register".to_string()),
+                    response: Some(AuditEventPayload::from_json(json!({
+                        "client_id": resp.client_id,
+                        "client_name": resp.client_name,
+                        "redirect_uris": resp.redirect_uris,
+                        "token_endpoint_auth_method": resp.token_endpoint_auth_method,
+                    }))),
+                    ..Default::default()
+                }),
             );
             (StatusCode::CREATED, Json(resp)).into_response()
         }
         Err(err) => {
-            state.record_event("oauth.dcr", format!("rejected: {err}"), None, None, true);
+            state.record_event_with_detail(
+                "oauth.dcr",
+                format!("rejected: {err}"),
+                None,
+                None,
+                true,
+                Some(AuditEventDetail {
+                    method: Some("POST /oauth/register".to_string()),
+                    response: Some(AuditEventPayload::from_json(json!({
+                        "error": "invalid_client_metadata",
+                        "error_description": err.to_string(),
+                    }))),
+                    ..Default::default()
+                }),
+            );
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "invalid_client_metadata", "error_description": err.to_string() })),
@@ -361,9 +391,30 @@ async fn oauth_token(
         }
     };
 
+    let grant_type_meta = req.grant_type.clone();
+    let client_id_meta = req.client_id.clone();
     match state.oauth.exchange_token(req, basic_auth) {
         Ok(resp) => {
-            state.record_event("oauth.token", "issued access token", None, None, false);
+            state.record_event_with_detail(
+                "oauth.token",
+                "issued access token",
+                None,
+                None,
+                false,
+                Some(AuditEventDetail {
+                    method: Some("POST /oauth/token".to_string()),
+                    request: Some(AuditEventPayload::from_json(json!({
+                        "grant_type": grant_type_meta,
+                        "client_id": client_id_meta,
+                    }))),
+                    response: Some(AuditEventPayload::from_json(json!({
+                        "token_type": resp.token_type,
+                        "expires_in": resp.expires_in,
+                        "scope": resp.scope,
+                    }))),
+                    ..Default::default()
+                }),
+            );
             (
                 StatusCode::OK,
                 [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
@@ -372,7 +423,25 @@ async fn oauth_token(
                 .into_response()
         }
         Err(err) => {
-            state.record_event("oauth.token", format!("denied: {err}"), None, None, true);
+            state.record_event_with_detail(
+                "oauth.token",
+                format!("denied: {err}"),
+                None,
+                None,
+                true,
+                Some(AuditEventDetail {
+                    method: Some("POST /oauth/token".to_string()),
+                    request: Some(AuditEventPayload::from_json(json!({
+                        "grant_type": grant_type_meta,
+                        "client_id": client_id_meta,
+                    }))),
+                    response: Some(AuditEventPayload::from_json(json!({
+                        "error": "invalid_grant",
+                        "error_description": err.to_string(),
+                    }))),
+                    ..Default::default()
+                }),
+            );
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "invalid_grant", "error_description": err.to_string() })),

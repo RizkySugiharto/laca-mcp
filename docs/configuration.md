@@ -16,7 +16,8 @@ Files stored under `<data_dir>`:
 | Path | Purpose |
 | :--- | :--- |
 | `config.toml` | User configuration written by `laca setup` or edited manually |
-| `oauth_state.json` | 6-digit Setup PIN, registered OAuth 2.1 clients, active tokens (`0600` on Unix; **blocked by `PathGuard`**) |
+| `oauth_state.json` | Registered OAuth 2.1 clients and active tokens (`0600` on Unix; **blocked by `PathGuard`**; the 6-digit Approval PIN auto-rotates every 30s in memory) |
+| `downstream_state.json` | Persistent per-server Enable/Disable state for downstream MCP servers managed from the dashboard |
 | `update_check.json` | Cached latest stable GitHub Release metadata for passive update notices (24h TTL) |
 | `spillovers/` | Content-addressed oversized tool outputs (`<snip_id>.txt`), `_index.json`, and working-memory `_notes.json` |
 | `cache/repomap/` | Per-root Tree-sitter AST tag caches (`<sha256-16>.json`) keyed by file `mtime` + byte size |
@@ -24,6 +25,7 @@ Files stored under `<data_dir>`:
 | `bin/cloudflared(.exe)` | Auto-downloaded `cloudflared` binary (when using Cloudflare Tunnel) |
 | `tailscale/` | Userspace `tailscaled.state` and Unix control socket (`tailscaled.sock`) |
 | `tmp/` | Ephemeral per-command CWD capture files (auto-deleted after each foreground `Bash` call) |
+| `script_runs/` | Ephemeral per-run `McpScript` zero-dependency SDK helpers (auto-deleted when each script exits) |
 
 ---
 
@@ -34,14 +36,27 @@ Global flag (applies to every subcommand):
 
 ### `laca setup`
 
-Runs the interactive 3-step arrow-key (`↑`/`↓` + `Enter`) setup wizard (tunnel provider, confirmation popups, start now).
+Runs the interactive 5-step arrow-key (`↑`/`↓`, `Space`, `Enter`) setup wizard (tunnel provider, confirmation popups, minimal Node.js >= 20 & Python >= 3.10 runtime check/install, recommended MCP servers, start now).
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--non-interactive` | `false` | Skip interactive menus and apply CLI flags/defaults |
 | `--tunnel <PROVIDER>` | `tailscale` | Tunnel provider (`tailscale`, `cloudflared`, `none`) used in non-interactive mode |
 | `--trust-annotations` | `false` | Set `security.trust_annotations = true` in non-interactive mode |
+| `--recommend <ID>` | *(none)* | Recommended MCP server ID(s) to install (repeatable or comma-separated; accepts `all`, e.g. `computer-use`) |
+| `-y, --yes` | `false` | Auto-confirm missing dependency installation and npm package pre-caching |
 | `--no-start` | `false` | Save `config.toml` and exit without starting the HTTP server or tunnel |
+
+### `laca recommend`
+
+Opens the interactive MultiSelect menu (`↑`/`↓` move, `Space` select, `Enter` submit) to add or remove curated downstream MCP servers, detect missing OS/session dependencies, run confirmed package-manager installs, and optionally pre-cache npm packages into the local `_npx` cache.
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--list` | `false` | List all registered recommended MCP servers and live prerequisite status without modifying `config.toml` |
+| `--install <ID>` | *(none)* | Install specific recommended MCP ID(s) (alias `--recommend`; repeatable, comma-separated, or `all`) |
+| `-y, --yes` | `false` | Auto-confirm dependency installation and npm pre-caching |
+| `--non-interactive` | `false` | Skip interactive prompts (use with `--install` or `--list`) |
 
 ### `laca start` *(default subcommand when `laca` is invoked with no args)*
 
@@ -57,7 +72,7 @@ Starts the Streamable HTTP MCP server, built-in tunnel supervisor, and loopback 
 
 ### `laca stdio`
 
-Runs the identical 12-tool MCP JSON-RPC dispatcher over newline-delimited stdin/stdout (logs sent to `stderr`).
+Runs the identical 15-tool MCP JSON-RPC dispatcher over newline-delimited stdin/stdout (logs sent to `stderr`).
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -121,6 +136,11 @@ port = 3789
 # public_base_url = "https://your-node.tailnet.ts.net"
 server_name = "laca-local-coding"
 require_oauth = true
+# Rolling web client call-budget telemetry (resets after 90s idle; disabled on local stdio or when 0)
+estimated_web_call_limit = 10
+budget_warn_at = 5
+budget_handoff_at = 8
+budget_idle_reset_secs = 90
 
 [security]
 # false = Gemini Web shows confirmation cards on mutating/shell tools (default)
@@ -155,7 +175,7 @@ extra_dirs = []
 instruction_char_budget = 3500
 
 [agent]
-# "auto" | "http" | "9router" | "agy" | "openclaude"
+# "auto" | "http" | "9router" | "agy" | "openclaude" | "claude" | "codex" | "gemini"
 default_backend = "auto"
 # Optional explicit OpenAI-compatible base URL (auto-probes 9Router :20128 & Ollama :11434 when unset)
 # api_base_url = "http://127.0.0.1:20128/v1"
@@ -164,9 +184,19 @@ default_backend = "auto"
 default_model = "auto"
 # Optional cheaper/faster model used for Explore / Plan / code-reviewer read-only subagents
 # fast_model = "gemini-2.5-flash"
-max_turns = 12
-# Foreground sync wait budget before auto-returning async agent_id (clamped 2000..44000 ms)
-sync_wait_ms = 38000
+# Max tool-calling turns (default 40; set 0 for unlimited continuous autonomous execution)
+max_turns = 40
+# Foreground sync wait budget before auto-returning async agent_id (clamped 2000..45000 ms)
+sync_wait_ms = 44000
+# CLI subagent wall-clock timeout in seconds (0 = unlimited)
+cli_timeout_secs = 0
+# Allow headless general-purpose CLI subagents to bypass interactive permission prompts
+# (also enabled when security.trust_annotations = true)
+cli_bypass_permissions = false
+# Forward downstream MCP screenshot images as vision blocks in HTTP Agent loops (auto text fallback)
+vision_enabled = true
+# Send a native OS desktop notification when a background-promoted Agent or McpScript job finishes
+notify_on_complete = true
 
 [rag]
 # Optional OpenAI-compatible /v1/embeddings endpoint for dense RRF reranking in RepoMap
@@ -179,9 +209,19 @@ max_files = 4000
 # "auto" | "powershell" | "bash" | "cmd"
 default_shell = "auto"
 # Foreground command wait before auto-backgrounding (clamped 1000..45000 ms)
-foreground_timeout_ms = 35000
+foreground_timeout_ms = 45000
 # Inline character cap before RTK compaction + spillover to snip_id
 max_inline_chars = 18000
+
+[script]
+# Default wall-clock ceiling for McpScript runs in seconds (1800 = 30m; 0 = unlimited)
+default_timeout_secs = 1800
+# Idle/no-activity watchdog in seconds (300 = 5m; 0 = disabled)
+default_idle_timeout_secs = 300
+# Foreground wait budget before auto-promoting to Monitor `script-<id>` (clamped 2000..48000 ms)
+sync_wait_ms = 45000
+# Bounded nesting depth shared across McpScript and Agent invocations
+max_nesting_depth = 2
 
 [downstream_mcp]
 # Auto-imports mcpServers from ~/.gemini/config/mcp_config.json, ~/.claude.json, ~/.openclaude/settings.json

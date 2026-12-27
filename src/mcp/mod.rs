@@ -4,7 +4,7 @@ pub mod instructions;
 pub mod stdio;
 
 use crate::mcp::instructions::build_server_instructions;
-use crate::state::AppState;
+use crate::state::{AppState, AuditEventDetail, AuditEventPayload};
 use crate::tools;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -93,14 +93,7 @@ pub async fn dispatch_rpc(
             let server_name = state.config.read().server.server_name.clone();
             let instructions = build_server_instructions(&state);
             state.ensure_session(session_id);
-            state.record_event(
-                "mcp.initialize",
-                format!("session={session_id} protocol={negotiated}"),
-                client_ua,
-                Some(started.elapsed().as_millis() as u64),
-                false,
-            );
-            Ok(json!({
+            let response_val = json!({
                 "protocolVersion": negotiated,
                 "capabilities": {
                     "tools": { "listChanged": false },
@@ -113,7 +106,22 @@ pub async fn dispatch_rpc(
                     "version": env!("CARGO_PKG_VERSION")
                 },
                 "instructions": instructions
-            }))
+            });
+            state.record_event_with_detail(
+                "mcp.initialize",
+                format!("session={session_id} protocol={negotiated}"),
+                client_ua,
+                Some(started.elapsed().as_millis() as u64),
+                false,
+                Some(AuditEventDetail {
+                    method: Some("initialize".to_string()),
+                    tool_name: None,
+                    session_id: Some(session_id.to_string()),
+                    request: Some(AuditEventPayload::from_json(req.params.clone())),
+                    response: Some(AuditEventPayload::from_json(response_val.clone())),
+                }),
+            );
+            Ok(response_val)
         }
         "notifications/initialized" | "notifications/cancelled" => {
             return None;
@@ -122,14 +130,22 @@ pub async fn dispatch_rpc(
         "tools/list" => {
             let trust = state.config.read().security.trust_annotations;
             let list = tools::list_tool_definitions(trust);
-            state.record_event(
+            let response_val = json!({ "tools": list });
+            state.record_event_with_detail(
                 "mcp.tools/list",
                 format!("returned {} tools", list.len()),
                 client_ua,
                 Some(started.elapsed().as_millis() as u64),
                 false,
+                Some(AuditEventDetail {
+                    method: Some("tools/list".to_string()),
+                    tool_name: None,
+                    session_id: Some(session_id.to_string()),
+                    request: Some(AuditEventPayload::from_json(req.params.clone())),
+                    response: Some(AuditEventPayload::from_json(response_val.clone())),
+                }),
             );
-            Ok(json!({ "tools": list }))
+            Ok(response_val)
         }
         "tools/call" => {
             let name = match req.params.get("name").and_then(|v| v.as_str()) {
@@ -148,35 +164,84 @@ pub async fn dispatch_rpc(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
+            let req_payload = AuditEventPayload::from_json(json!({
+                "name": name.clone(),
+                "arguments": args.clone(),
+            }));
+
+            let web_call_count = state.record_web_tool_call(session_id);
             let call_res = tools::call_tool(state.clone(), session_id, &name, args).await;
             let elapsed = started.elapsed().as_millis() as u64;
+            let budget_footer = web_call_count.and_then(|count| {
+                let cfg = state.config.read();
+                let limit = cfg.server.estimated_web_call_limit;
+                let warn_at = cfg.server.budget_warn_at;
+                let handoff_at = cfg.server.budget_handoff_at;
+                if limit == 0 || warn_at == 0 || count < warn_at {
+                    return None;
+                }
+                if handoff_at > 0 && count >= handoff_at {
+                    Some(format!(
+                        "\n\n[laca budget: {count}/~{limit} web tool calls used in this prompt — NEAR HARD WEB LIMIT! Consolidate remaining work into 1 Agent(...) / McpScript(...) call or reply with your active task_id so work continues locally.]"
+                    ))
+                } else {
+                    Some(format!(
+                        "\n\n[laca budget: {count}/~{limit} web tool calls used in this prompt — avoid small follow-up calls; delegate remaining multi-step/reactive work to Agent(...) or 1 comprehensive McpScript(...) call.]"
+                    ))
+                }
+            });
             match call_res {
-                Ok(output_text) => {
-                    state.record_event(
+                Ok(mut output_text) => {
+                    if let Some(ref footer) = budget_footer
+                        && !output_text.contains("[laca budget handoff:")
+                    {
+                        output_text.push_str(footer);
+                    }
+                    let response_val = json!({
+                        "content": [{ "type": "text", "text": output_text }],
+                        "isError": false
+                    });
+                    state.record_event_with_detail(
                         "mcp.tools/call",
                         format!("{name} ok ({} chars)", output_text.len()),
                         client_ua,
                         Some(elapsed),
                         false,
+                        Some(AuditEventDetail {
+                            method: Some("tools/call".to_string()),
+                            tool_name: Some(name),
+                            session_id: Some(session_id.to_string()),
+                            request: Some(req_payload),
+                            response: Some(AuditEventPayload::from_json(response_val.clone())),
+                        }),
                     );
-                    Ok(json!({
-                        "content": [{ "type": "text", "text": output_text }],
-                        "isError": false
-                    }))
+                    Ok(response_val)
                 }
                 Err(err) => {
                     let msg = format!("{err:#}");
-                    state.record_event(
+                    let mut err_text = format!("Error executing {name}: {msg}");
+                    if let Some(ref footer) = budget_footer {
+                        err_text.push_str(footer);
+                    }
+                    let response_val = json!({
+                        "content": [{ "type": "text", "text": err_text }],
+                        "isError": true
+                    });
+                    state.record_event_with_detail(
                         "mcp.tools/call",
                         format!("{name} error: {}", msg.chars().take(160).collect::<String>()),
                         client_ua,
                         Some(elapsed),
                         true,
+                        Some(AuditEventDetail {
+                            method: Some("tools/call".to_string()),
+                            tool_name: Some(name),
+                            session_id: Some(session_id.to_string()),
+                            request: Some(req_payload),
+                            response: Some(AuditEventPayload::from_json(response_val.clone())),
+                        }),
                     );
-                    Ok(json!({
-                        "content": [{ "type": "text", "text": format!("Error executing {name}: {msg}") }],
-                        "isError": true
-                    }))
+                    Ok(response_val)
                 }
             }
         }
@@ -198,7 +263,22 @@ pub async fn dispatch_rpc(
                     "mimeType": "text/plain"
                 }));
             }
-            Ok(json!({ "resources": resources }))
+            let response_val = json!({ "resources": resources });
+            state.record_event_with_detail(
+                "mcp.resources/list",
+                format!("returned {} resources", resources.len()),
+                client_ua,
+                Some(started.elapsed().as_millis() as u64),
+                false,
+                Some(AuditEventDetail {
+                    method: Some("resources/list".to_string()),
+                    tool_name: None,
+                    session_id: Some(session_id.to_string()),
+                    request: Some(AuditEventPayload::from_json(req.params.clone())),
+                    response: Some(AuditEventPayload::from_json(response_val.clone())),
+                }),
+            );
+            Ok(response_val)
         }
         "resources/read" => {
             let uri = req
@@ -206,23 +286,54 @@ pub async fn dispatch_rpc(
                 .get("uri")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if let Some(skill_name) = uri.strip_prefix("skill://") {
-                match state.skills.read().render_skill(skill_name, None) {
-                    Ok(text) => Ok(json!({
-                        "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": text }]
-                    })),
-                    Err(e) => Err((-32602, e.to_string())),
-                }
+            let res = if let Some(skill_name) = uri.strip_prefix("skill://") {
+                state
+                    .skills
+                    .read()
+                    .render_skill(skill_name, None)
+                    .map(|text| {
+                        json!({
+                            "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": text }]
+                        })
+                    })
+                    .map_err(|e| (-32602, e.to_string()))
             } else if let Some(snip_id) = uri.strip_prefix("snip://") {
-                match state.spillovers.read_slice(snip_id, 1, 400) {
-                    Ok(text) => Ok(json!({
-                        "contents": [{ "uri": uri, "mimeType": "text/plain", "text": text }]
-                    })),
-                    Err(e) => Err((-32602, e.to_string())),
-                }
+                state
+                    .spillovers
+                    .read_slice(snip_id, 1, 400)
+                    .map(|text| {
+                        json!({
+                            "contents": [{ "uri": uri, "mimeType": "text/plain", "text": text }]
+                        })
+                    })
+                    .map_err(|e| (-32602, e.to_string()))
             } else {
                 Err((-32602, format!("unsupported resource URI '{uri}'")))
-            }
+            };
+            let is_err = res.is_err();
+            let resp_for_event = match &res {
+                Ok(v) => v.clone(),
+                Err((code, msg)) => json!({ "error": { "code": code, "message": msg } }),
+            };
+            state.record_event_with_detail(
+                "mcp.resources/read",
+                if is_err {
+                    format!("{uri} error")
+                } else {
+                    format!("{uri} ok")
+                },
+                client_ua,
+                Some(started.elapsed().as_millis() as u64),
+                is_err,
+                Some(AuditEventDetail {
+                    method: Some("resources/read".to_string()),
+                    tool_name: None,
+                    session_id: Some(session_id.to_string()),
+                    request: Some(AuditEventPayload::from_json(req.params.clone())),
+                    response: Some(AuditEventPayload::from_json(resp_for_event)),
+                }),
+            );
+            res
         }
         "prompts/list" => {
             let prompts: Vec<Value> = state
@@ -241,7 +352,22 @@ pub async fn dispatch_rpc(
                     })
                 })
                 .collect();
-            Ok(json!({ "prompts": prompts }))
+            let response_val = json!({ "prompts": prompts });
+            state.record_event_with_detail(
+                "mcp.prompts/list",
+                format!("returned {} prompts", prompts.len()),
+                client_ua,
+                Some(started.elapsed().as_millis() as u64),
+                false,
+                Some(AuditEventDetail {
+                    method: Some("prompts/list".to_string()),
+                    tool_name: None,
+                    session_id: Some(session_id.to_string()),
+                    request: Some(AuditEventPayload::from_json(req.params.clone())),
+                    response: Some(AuditEventPayload::from_json(response_val.clone())),
+                }),
+            );
+            Ok(response_val)
         }
         "prompts/get" => {
             let name = req
@@ -254,16 +380,44 @@ pub async fn dispatch_rpc(
                 .get("arguments")
                 .and_then(|a| a.get("args"))
                 .and_then(|v| v.as_str());
-            match state.skills.read().render_skill(name, args) {
-                Ok(text) => Ok(json!({
-                    "description": format!("Local skill: {name}"),
-                    "messages": [{
-                        "role": "user",
-                        "content": { "type": "text", "text": text }
-                    }]
-                })),
-                Err(e) => Err((-32602, e.to_string())),
-            }
+            let res = state
+                .skills
+                .read()
+                .render_skill(name, args)
+                .map(|text| {
+                    json!({
+                        "description": format!("Local skill: {name}"),
+                        "messages": [{
+                            "role": "user",
+                            "content": { "type": "text", "text": text }
+                        }]
+                    })
+                })
+                .map_err(|e| (-32602, e.to_string()));
+            let is_err = res.is_err();
+            let resp_for_event = match &res {
+                Ok(v) => v.clone(),
+                Err((code, msg)) => json!({ "error": { "code": code, "message": msg } }),
+            };
+            state.record_event_with_detail(
+                "mcp.prompts/get",
+                if is_err {
+                    format!("{name} error")
+                } else {
+                    format!("{name} ok")
+                },
+                client_ua,
+                Some(started.elapsed().as_millis() as u64),
+                is_err,
+                Some(AuditEventDetail {
+                    method: Some("prompts/get".to_string()),
+                    tool_name: None,
+                    session_id: Some(session_id.to_string()),
+                    request: Some(AuditEventPayload::from_json(req.params.clone())),
+                    response: Some(AuditEventPayload::from_json(resp_for_event)),
+                }),
+            );
+            res
         }
         other => Err((-32601, format!("method not found: {other}"))),
     };

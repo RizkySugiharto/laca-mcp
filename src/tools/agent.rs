@@ -1,14 +1,23 @@
 use crate::config::AppConfig;
+use crate::mcp::downstream::parse_downstream_tool_name;
+use crate::recommendations::deps::find_in_path;
 use crate::security::AccessMode;
 use crate::state::{AppState, TaskKind, TaskStatus};
 use crate::tools;
+use crate::tools::tool_search::format_mcp_tool_result;
 use anyhow::{Context, Result, bail};
 use futures_util::future::join_all;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Instant;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+
+const MAX_VISION_IMAGES_PER_TURN: usize = 2;
+const MAX_VISION_IMAGE_B64_CHARS: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct AgentArgs {
@@ -31,7 +40,10 @@ struct AgentArgs {
     #[serde(default)]
     run_in_background: bool,
     agent_id: Option<String>,
+    /// Maximum tool-calling iterations (default 40; set 0 for unlimited continuous loop).
     max_turns: Option<usize>,
+    /// Optional CLI subagent timeout in seconds (default 0 = unlimited).
+    timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -49,13 +61,54 @@ enum ResolvedBackend {
     },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CliKind {
     Agy,
     OpenClaude,
+    Claude,
+    Codex,
+    Gemini,
+}
+
+/// Fast synchronous probe of locally configured/installed Agent backends so `initialize.instructions`
+/// can advertise live readiness to Gemini Web / remote clients without blocking startup.
+pub fn detect_ready_backends_summary(cfg: &crate::config::AgentConfig) -> Vec<String> {
+    let mut found = Vec::new();
+    if let Some(ref base) = cfg.api_base_url
+        && !base.trim().is_empty()
+    {
+        found.push(format!("HTTP API ({})", base.trim()));
+    }
+    if std::env::var("GEMINI_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
+        found.push("Gemini API".to_string());
+    }
+    if std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
+        found.push("OpenAI API".to_string());
+    }
+    for (bin, label) in [
+        ("agy", "agy CLI"),
+        ("openclaude", "openclaude CLI"),
+        ("claude", "claude CLI"),
+        ("codex", "codex CLI"),
+        ("gemini", "gemini CLI"),
+    ] {
+        if find_in_path(bin).is_some() {
+            found.push(label.to_string());
+        }
+    }
+    found
 }
 
 pub async fn execute(state: Arc<AppState>, session_id: &str, raw_args: Value) -> Result<String> {
+    execute_at_depth(state, session_id, raw_args, 0).await
+}
+
+pub async fn execute_at_depth(
+    state: Arc<AppState>,
+    session_id: &str,
+    raw_args: Value,
+    depth: usize,
+) -> Result<String> {
     let args: AgentArgs = serde_json::from_value(raw_args).context("invalid Agent arguments")?;
 
     let action = args.action.as_deref().unwrap_or_else(|| {
@@ -117,7 +170,7 @@ pub async fn execute(state: Arc<AppState>, session_id: &str, raw_args: Value) ->
             }
             Ok(out)
         }
-        "run" => run_subagent(state, session_id, args).await,
+        "run" => run_subagent(state, session_id, args, depth).await,
         other => bail!("unknown Agent action '{other}' (expected run|status|stop|list)"),
     }
 }
@@ -151,7 +204,14 @@ async fn run_subagent(
     state: Arc<AppState>,
     parent_session_id: &str,
     args: AgentArgs,
+    depth: usize,
 ) -> Result<String> {
+    let max_depth = state.config.read().script.max_nesting_depth;
+    if depth >= max_depth {
+        bail!(
+            "Agent nesting depth limit reached (depth={depth}, max_nesting_depth={max_depth}). Increase `[script] max_nesting_depth` in config.toml if deeper nesting is required."
+        );
+    }
     let raw_prompt = args
         .prompt
         .as_deref()
@@ -174,7 +234,14 @@ async fn run_subagent(
     let read_only = matches!(subagent_type.as_str(), "Explore" | "Plan" | "code-reviewer");
 
     let cfg = state.config.read().agent.clone();
-    let max_turns = args.max_turns.unwrap_or(cfg.max_turns).clamp(1, 30);
+    let max_turns = match args.max_turns.unwrap_or(cfg.max_turns) {
+        0 => 0,
+        n => n.min(500),
+    };
+    let cli_timeout_secs = args.timeout_secs.unwrap_or(cfg.cli_timeout_secs);
+    let bypass_perms =
+        state.config.read().security.trust_annotations || cfg.cli_bypass_permissions;
+    let vision_enabled = cfg.vision_enabled;
     let backend_pref = args
         .backend
         .as_deref()
@@ -235,8 +302,15 @@ async fn run_subagent(
     let wt_note_bg = worktree_note.clone();
     let backend_bg = backend.clone();
     let subagent_type_bg = subagent_type.clone();
+    let run_bg_flag = args.run_in_background;
+    let agent_started = Instant::now();
 
     tokio::spawn(async move {
+        let turns_label = if max_turns == 0 {
+            "unlimited".to_string()
+        } else {
+            max_turns.to_string()
+        };
         let exec_fut = async {
             match backend_bg {
                 ResolvedBackend::OpenAiHttp {
@@ -247,7 +321,9 @@ async fn run_subagent(
                 } => {
                     state_bg.bg_tasks.push_line(
                         &aid,
-                        format!("Starting native Rust subagent via {label} (model={model}, max_turns={max_turns})"),
+                        format!(
+                            "Starting native Rust autonomous agent via {label} (model={model}, max_turns={turns_label}, vision={vision_enabled})"
+                        ),
                     );
                     run_http_agent_loop(
                         state_bg.clone(),
@@ -260,6 +336,8 @@ async fn run_subagent(
                         read_only,
                         &prompt,
                         max_turns,
+                        depth + 1,
+                        vision_enabled,
                     )
                     .await
                 }
@@ -270,16 +348,27 @@ async fn run_subagent(
                 } => {
                     state_bg.bg_tasks.push_line(
                         &aid,
-                        format!("Delegating subagent to local CLI '{program}' (read_only={read_only})"),
+                        format!(
+                            "Delegating autonomous task to local CLI '{program}' (read_only={read_only}, bypass_perms={bypass_perms}, timeout={}s)",
+                            if cli_timeout_secs == 0 {
+                                "unlimited".to_string()
+                            } else {
+                                cli_timeout_secs.to_string()
+                            }
+                        ),
                     );
                     run_cli_subagent(
+                        state_bg.clone(),
+                        &aid,
                         &program,
                         kind,
                         model.as_deref(),
                         &work_cwd,
                         &prompt,
                         read_only,
+                        bypass_perms,
                         max_turns,
+                        cli_timeout_secs,
                     )
                     .await
                 }
@@ -291,6 +380,7 @@ async fn run_subagent(
             _ = cancel_rx => Err(anyhow::anyhow!("cancelled by Monitor/Agent stop")),
         };
 
+        let promoted_to_bg = run_bg_flag || agent_started.elapsed().as_secs() >= 5;
         match result {
             Ok(mut text) => {
                 if let Some(note) = wt_note_bg {
@@ -304,14 +394,32 @@ async fn run_subagent(
                 );
                 state_bg
                     .bg_tasks
-                    .finish(&aid, TaskStatus::Completed, Some(0), Some(compacted));
+                    .finish(&aid, TaskStatus::Completed, Some(0), Some(compacted.clone()));
+                if promoted_to_bg {
+                    state_bg.notify_background_task_completion(
+                        &aid,
+                        "Agent",
+                        &description,
+                        true,
+                        &compacted,
+                    );
+                }
             }
             Err(err) => {
                 let msg = format!("Subagent failed: {err:#}");
                 state_bg.bg_tasks.push_line(&aid, msg.clone());
                 state_bg
                     .bg_tasks
-                    .finish(&aid, TaskStatus::Failed, Some(1), Some(msg));
+                    .finish(&aid, TaskStatus::Failed, Some(1), Some(msg.clone()));
+                if promoted_to_bg && !msg.contains("cancelled by Monitor") {
+                    state_bg.notify_background_task_completion(
+                        &aid,
+                        "Agent",
+                        &description,
+                        false,
+                        &msg,
+                    );
+                }
             }
         }
     });
@@ -354,8 +462,9 @@ fn is_read_only_leaf(tool_name: &str) -> bool {
     )
 }
 
-/// Native Rust OpenAI-compatible multi-turn tool-calling agent loop with parallel read-only lanes
-/// and long-horizon outcome-first discipline (works with 9Router, Ollama, OpenAI, OpenRouter, Gemini).
+/// Native Rust OpenAI-compatible multi-turn tool-calling agent loop with parallel read-only lanes,
+/// multimodal vision image forwarding (with automatic text fallback), and unlimited continuous runs
+/// when `max_turns == 0` (works with 9Router, Ollama, OpenAI, OpenRouter, Gemini).
 #[allow(clippy::too_many_arguments)]
 async fn run_http_agent_loop(
     state: Arc<AppState>,
@@ -368,12 +477,46 @@ async fn run_http_agent_loop(
     read_only: bool,
     prompt: &str,
     max_turns: usize,
+    child_depth: usize,
+    vision_enabled: bool,
 ) -> Result<String> {
+    let max_depth = state.config.read().script.max_nesting_depth;
+    let can_nest = child_depth < max_depth;
     let allowed_tools: Vec<&str> = if read_only {
         vec!["Read", "Glob", "Grep", "RepoMap", "Skill", "snip"]
+    } else if can_nest {
+        vec![
+            "Read",
+            "Write",
+            "Edit",
+            "Glob",
+            "Grep",
+            "Bash",
+            "Monitor",
+            "RepoMap",
+            "Skill",
+            "snip",
+            "ToolSearch",
+            "McpBatch",
+            "McpScript",
+            "Batch",
+            "Agent",
+        ]
     } else {
         vec![
-            "Read", "Write", "Edit", "Glob", "Grep", "Bash", "RepoMap", "Skill", "snip", "Batch",
+            "Read",
+            "Write",
+            "Edit",
+            "Glob",
+            "Grep",
+            "Bash",
+            "Monitor",
+            "RepoMap",
+            "Skill",
+            "snip",
+            "ToolSearch",
+            "McpBatch",
+            "Batch",
         ]
     };
 
@@ -396,16 +539,17 @@ async fn run_http_agent_loop(
         })
         .collect();
 
-    // Pseudo-formal outcome-first long-horizon system prompt
+    // Universal autonomous agent system prompt (coding, desktop GUI via computer-use, browser, continuous ops)
     let system_prompt = format!(
-        "You are an autonomous local Rust coding subagent ({subagent_type}).\n\
+        "You are an autonomous local executor agent ({subagent_type}) running directly on the user's machine.\n\
          Working directory (CWD): {}\n\
          Allowed tools: {:?}\n\n\
          CONTRACT:\n\
-         1. EVIDENCE-GROUNDED: Every reported file path, line number, symbol, edit, and command exit code MUST trace directly to tool output observed in this session. Never fabricate or assume unverified disk state.\n\
-         2. BATCHING EFFICIENCY: Minimize iterations by using `RepoMap(include_snippets=true)`, `Read(files=[...])`, `Grep(queries=[...])`, `Edit(edits=[...], verify_command=...)`, and `Batch(steps=[...])`.\n\
-         3. DOES NOT COUNT: Partial sketches, unapplied code blocks in prose, or unverified fixes do not count as done. If mutating files, run the relevant build/test/typecheck before returning.\n\
-         4. AUDIT BEFORE RETURN: Verify your changes satisfy every requirement and left no syntax errors or unintended side effects. Return a concise, concrete deliverable listing verified changes and exact verification output.",
+         1. UNIVERSAL EXECUTION: Handle coding, debugging, research, desktop GUI automation (`computer-use` MCP), browser flows (`chrome-devtools-mcp`), and multi-step recovery loops end-to-end without handing incomplete work back early.\n\
+         2. EVIDENCE-GROUNDED: Every reported file path, line number, window/app state, edit, and exit code MUST trace directly to tool output observed in this session. Never fabricate or assume unverified state.\n\
+         3. BATCHING & CODE MODE EFFICIENCY: Use `ToolSearch(query=\"<server>\")` (compact signatures by default), `McpBatch(server=..., calls=[...])`, and `McpScript(language=\"python\"|\"javascript\", code=...)` for multi-step/looping external MCP workflows; use `RepoMap(include_snippets=true)`, `Read(files=[...])`, `Grep(queries=[...])`, `Edit(edits=[...], verify_command=...)`, and `Batch(steps=[...])` for codebase work.\n\
+         4. ADAPT ON FAILURE: If one strategy fails (e.g. GUI app launch blocked, selector missing, build error), inspect the actual output/screen and try alternative approaches until the goal is verifiably achieved.\n\
+         5. AUDIT BEFORE RETURN: Verify your outcome satisfies every requirement. Return a concise, concrete summary of verified actions and results.",
         state.session_cwd(child_session).display(),
         allowed_tools
     );
@@ -419,29 +563,58 @@ async fn run_http_agent_loop(
         .timeout(std::time::Duration::from_secs(120))
         .build()?;
     let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let mut vision_active = vision_enabled;
+    let mut turn = 0usize;
 
-    for turn in 1..=max_turns {
+    loop {
+        turn += 1;
+        if max_turns > 0 && turn > max_turns {
+            bail!("subagent reached max_turns={max_turns} without returning a final answer");
+        }
+        let turn_label = if max_turns == 0 {
+            format!("turn {turn}/∞")
+        } else {
+            format!("turn {turn}/{max_turns}")
+        };
         state
             .bg_tasks
-            .push_line(agent_id, format!("turn {turn}/{max_turns}: calling {model}"));
+            .push_line(agent_id, format!("{turn_label}: calling {model}"));
 
-        let body = json!({
-            "model": model,
-            "messages": messages,
-            "tools": openai_tools,
-            "tool_choice": "auto"
-        });
+        let (status, text) = loop {
+            let body = json!({
+                "model": model,
+                "messages": messages,
+                "tools": openai_tools,
+                "tool_choice": "auto"
+            });
 
-        let mut req = client.post(&endpoint).json(&body);
-        if let Some(k) = api_key {
-            req = req.bearer_auth(k);
-        }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("subagent HTTP request failed ({endpoint})"))?;
-        let status = resp.status();
-        let text = resp.text().await?;
+            let mut req = client.post(&endpoint).json(&body);
+            if let Some(k) = api_key {
+                req = req.bearer_auth(k);
+            }
+            let resp = req
+                .send()
+                .await
+                .with_context(|| format!("subagent HTTP request failed ({endpoint})"))?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success()
+                && vision_active
+                && has_vision_messages(&messages)
+                && matches!(status.as_u16(), 400 | 415 | 422)
+            {
+                // Automatic text/OCR fallback when the active HTTP model rejects multimodal image blocks.
+                vision_active = false;
+                strip_vision_messages(&mut messages);
+                state.bg_tasks.push_line(
+                    agent_id,
+                    "[vision] model rejected image_url blocks — falling back to text/accessibility/OCR"
+                        .to_string(),
+                );
+                continue;
+            }
+            break (status, text);
+        };
         if !status.is_success() {
             bail!(
                 "subagent API returned HTTP {status}: {}",
@@ -503,6 +676,7 @@ async fn run_http_agent_loop(
             })
             .collect();
 
+        let mut turn_images: Vec<(String, String)> = Vec::new();
         let mut i = 0usize;
         while i < parsed_calls.len() {
             if is_read_only_leaf(&parsed_calls[i].1) {
@@ -523,30 +697,46 @@ async fn run_http_agent_loop(
                     async move {
                         st.bg_tasks
                             .push_line(&aid_s, format!("  -> [parallel] tool {fname}"));
-                        let out =
-                            dispatch_subagent_tool(st, &cs, &fname, pargs, &allowed, &stype).await;
-                        (cid, out)
+                        let (out, imgs) = dispatch_subagent_tool(
+                            st,
+                            &cs,
+                            &fname,
+                            pargs,
+                            &allowed,
+                            &stype,
+                            child_depth,
+                            vision_active,
+                        )
+                        .await;
+                        (cid, out, imgs)
                     }
                 });
-                for (cid, tool_out) in join_all(futs).await {
+                for (cid, tool_out, imgs) in join_all(futs).await {
                     messages.push(json!({
                         "role": "tool",
                         "tool_call_id": cid,
                         "content": tool_out
                     }));
+                    for img in imgs {
+                        if turn_images.len() < MAX_VISION_IMAGES_PER_TURN {
+                            turn_images.push(img);
+                        }
+                    }
                 }
             } else {
                 let (call_id, fn_name, parsed_args) = &parsed_calls[i];
                 state
                     .bg_tasks
                     .push_line(agent_id, format!("  -> tool {fn_name}"));
-                let tool_out = dispatch_subagent_tool(
+                let (tool_out, imgs) = dispatch_subagent_tool(
                     state.clone(),
                     child_session,
                     fn_name,
                     parsed_args.clone(),
                     &allowed_tools,
                     subagent_type,
+                    child_depth,
+                    vision_active,
                 )
                 .await;
                 messages.push(json!({
@@ -554,14 +744,85 @@ async fn run_http_agent_loop(
                     "tool_call_id": call_id,
                     "content": tool_out
                 }));
+                for img in imgs {
+                    if turn_images.len() < MAX_VISION_IMAGES_PER_TURN {
+                        turn_images.push(img);
+                    }
+                }
                 i += 1;
             }
         }
-    }
 
-    bail!("subagent reached max_turns={max_turns} without returning a final answer")
+        if vision_active && !turn_images.is_empty() {
+            // Keep only the latest screenshot turn in history to avoid ballooning vision token usage.
+            strip_vision_messages(&mut messages);
+            let mut parts = vec![json!({
+                "type": "text",
+                "text": "[Attached screenshot(s) returned by the tool call above — inspect visually and decide the next action.]"
+            })];
+            for (mime, b64) in turn_images {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:{mime};base64,{b64}") }
+                }));
+            }
+            messages.push(json!({
+                "role": "user",
+                "content": parts
+            }));
+        }
+    }
 }
 
+fn has_vision_messages(messages: &[Value]) -> bool {
+    messages.iter().any(|m| {
+        m.get("content")
+            .and_then(|c| c.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|p| p.get("type").and_then(|t| t.as_str()) == Some("image_url"))
+            })
+    })
+}
+
+fn strip_vision_messages(messages: &mut Vec<Value>) {
+    messages.retain(|m| {
+        !m.get("content")
+            .and_then(|c| c.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|p| p.get("type").and_then(|t| t.as_str()) == Some("image_url"))
+            })
+    });
+}
+
+fn extract_vision_images(val: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(arr) = val.get("content").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for block in arr {
+        if out.len() >= MAX_VISION_IMAGES_PER_TURN {
+            break;
+        }
+        if block.get("type").and_then(|t| t.as_str()) == Some("image")
+            && let Some(data) = block.get("data").and_then(|d| d.as_str())
+            && !data.is_empty()
+            && data.len() <= MAX_VISION_IMAGE_B64_CHARS
+        {
+            let mime = block
+                .get("mimeType")
+                .or_else(|| block.get("mime_type"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("image/png")
+                .to_string();
+            out.push((mime, data.to_string()));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_subagent_tool(
     state: Arc<AppState>,
     child_session: &str,
@@ -569,10 +830,53 @@ async fn dispatch_subagent_tool(
     parsed_args: Value,
     allowed_tools: &[&str],
     subagent_type: &str,
-) -> String {
+    child_depth: usize,
+    capture_vision: bool,
+) -> (String, Vec<(String, String)>) {
     if !allowed_tools.contains(&fn_name) {
-        return format!("Error: tool '{fn_name}' is not permitted for {subagent_type} subagent.");
+        return (
+            format!("Error: tool '{fn_name}' is not permitted for {subagent_type} subagent."),
+            Vec::new(),
+        );
     }
+
+    // Intercept direct downstream MCP invocations via ToolSearch when vision forwarding is active
+    // so we capture raw base64 screenshot blocks cleanly alongside formatted text.
+    if capture_vision
+        && fn_name == "ToolSearch"
+        && let Some(invoke_tool) = parsed_args
+            .get("invoke_tool")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+        && invoke_tool.starts_with("mcp__")
+        && let Ok((server_name, _)) = parse_downstream_tool_name(invoke_tool)
+    {
+        let invoke_args = parsed_args
+            .get("invoke_args")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let timeout_ms = parsed_args.get("timeout_ms").and_then(|v| v.as_u64());
+        let opts = state
+            .downstream
+            .effective_call_options(server_name, timeout_ms);
+        return match state
+            .downstream
+            .call_tool_with_options(invoke_tool, invoke_args, opts, None)
+            .await
+        {
+            Ok(raw_val) => {
+                let imgs = extract_vision_images(&raw_val);
+                let formatted = format_mcp_tool_result(&raw_val);
+                let compacted =
+                    state
+                        .spillovers
+                        .compact_or_spill("ToolSearch", invoke_tool, &formatted, 18_000);
+                (compacted, imgs)
+            }
+            Err(e) => (format!("Error: {e:#}"), Vec::new()),
+        };
+    }
+
     let res = match fn_name {
         "Read" => tools::read::execute(state, child_session, parsed_args).await,
         "Write" => tools::write::execute(state, child_session, parsed_args).await,
@@ -580,29 +884,124 @@ async fn dispatch_subagent_tool(
         "Glob" => tools::glob::execute(state, child_session, parsed_args).await,
         "Grep" => tools::grep::execute(state, child_session, parsed_args).await,
         "Bash" => tools::bash::execute(state, child_session, parsed_args).await,
+        "Monitor" => tools::monitor::execute(state, child_session, parsed_args).await,
         "RepoMap" => tools::repomap_tool::execute(state, child_session, parsed_args).await,
         "Skill" => tools::skill_tool::execute(state, child_session, parsed_args).await,
         "snip" => tools::snip::execute(state, child_session, parsed_args).await,
+        "ToolSearch" => tools::tool_search::execute(state, child_session, parsed_args).await,
+        "McpBatch" => {
+            tools::call_tool_boxed(
+                state,
+                child_session.to_string(),
+                "McpBatch".to_string(),
+                parsed_args,
+                child_depth,
+            )
+            .await
+        }
+        "McpScript" => {
+            tools::call_tool_boxed(
+                state,
+                child_session.to_string(),
+                "McpScript".to_string(),
+                parsed_args,
+                child_depth,
+            )
+            .await
+        }
+        "Agent" => {
+            tools::call_tool_boxed(
+                state,
+                child_session.to_string(),
+                "Agent".to_string(),
+                parsed_args,
+                child_depth,
+            )
+            .await
+        }
         "Batch" => {
-            tools::batch::execute_scoped(state, child_session, parsed_args, allowed_tools).await
+            tools::batch::execute_scoped_at_depth(
+                state,
+                child_session,
+                parsed_args,
+                allowed_tools,
+                child_depth,
+            )
+            .await
         }
         _ => Err(anyhow::anyhow!("tool '{fn_name}' not permitted in subagent")),
     };
-    match res {
+    let text = match res {
         Ok(ok) => ok,
         Err(e) => format!("Error: {e:#}"),
+    };
+    (text, Vec::new())
+}
+
+fn write_ephemeral_cli_mcp_config(state: &AppState, agent_id: &str) -> Option<PathBuf> {
+    let servers = state.config.read().downstream_mcp.servers.clone();
+    let mut mcp_servers = serde_json::Map::new();
+    for (name, spec) in servers {
+        if spec.disabled {
+            continue;
+        }
+        if let Some(cmd) = spec.command {
+            let mut obj = serde_json::Map::new();
+            obj.insert("command".into(), json!(cmd));
+            if !spec.args.is_empty() {
+                obj.insert("args".into(), json!(spec.args));
+            }
+            if !spec.env.is_empty() {
+                obj.insert("env".into(), json!(spec.env));
+            }
+            mcp_servers.insert(name, Value::Object(obj));
+        } else if let Some(url) = spec.url {
+            let mut obj = serde_json::Map::new();
+            obj.insert("url".into(), json!(url));
+            if !spec.headers.is_empty() {
+                obj.insert("headers".into(), json!(spec.headers));
+            }
+            mcp_servers.insert(name, Value::Object(obj));
+        }
+    }
+    if mcp_servers.is_empty() {
+        return None;
+    }
+    let dir = state.data_dir.join("script_runs");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("agent-mcp-{agent_id}.json"));
+    let payload = json!({ "mcpServers": mcp_servers });
+    if serde_json::to_string_pretty(&payload)
+        .ok()
+        .and_then(|s| std::fs::write(&path, s).ok())
+        .is_some()
+    {
+        Some(path)
+    } else {
+        None
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_cli_subagent(
+    state: Arc<AppState>,
+    agent_id: &str,
     program: &str,
     kind: CliKind,
     model: Option<&str>,
     cwd: &Path,
     prompt: &str,
     read_only: bool,
+    bypass_perms: bool,
     max_turns: usize,
+    cli_timeout_secs: u64,
 ) -> Result<String> {
+    let mcp_cfg_path = if matches!(kind, CliKind::OpenClaude | CliKind::Claude) {
+        write_ephemeral_cli_mcp_config(&state, agent_id)
+    } else {
+        None
+    };
+
     let mut cmd = if cfg!(windows) && !program.to_lowercase().ends_with(".exe") {
         let mut c = Command::new("cmd");
         c.arg("/C").arg(program);
@@ -610,10 +1009,21 @@ async fn run_cli_subagent(
     } else {
         Command::new(program)
     };
-    cmd.current_dir(cwd);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
     match kind {
         CliKind::Agy => {
-            let mode = if read_only { "plan" } else { "accept-edits" };
+            let mode = if read_only { "plan" } else { "auto" };
+            let timeout_str = format!("{cli_timeout_secs}s");
             cmd.args([
                 "-p",
                 prompt,
@@ -622,15 +1032,23 @@ async fn run_cli_subagent(
                 "--mode",
                 mode,
                 "--print-timeout",
-                "300s",
+                &timeout_str,
             ]);
+            if bypass_perms && !read_only {
+                cmd.arg("--dangerously-skip-permissions");
+            }
             if let Some(m) = model {
                 cmd.args(["--model", m]);
             }
         }
-        CliKind::OpenClaude => {
-            let perm_mode = if read_only { "plan" } else { "acceptEdits" };
-            let turns_str = max_turns.to_string();
+        CliKind::OpenClaude | CliKind::Claude => {
+            let perm_mode = if read_only {
+                "plan"
+            } else if bypass_perms {
+                "bypassPermissions"
+            } else {
+                "acceptEdits"
+            };
             cmd.args([
                 "-p",
                 prompt,
@@ -638,23 +1056,127 @@ async fn run_cli_subagent(
                 "text",
                 "--permission-mode",
                 perm_mode,
-                "--max-turns",
-                &turns_str,
                 "--no-session-persistence",
             ]);
+            if max_turns > 0 {
+                let turns_str = max_turns.to_string();
+                cmd.args(["--max-turns", &turns_str]);
+            }
+            if let Some(ref cfg_path) = mcp_cfg_path {
+                cmd.arg("--mcp-config").arg(cfg_path);
+            }
+            if let Some(m) = model {
+                cmd.args(["--model", m]);
+            }
+        }
+        CliKind::Codex => {
+            cmd.arg("exec");
+            if read_only {
+                cmd.args(["--sandbox", "read-only"]);
+            } else if bypass_perms {
+                cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+            } else {
+                cmd.arg("--full-auto");
+            }
+            if let Some(m) = model {
+                cmd.args(["--model", m]);
+            }
+            cmd.arg(prompt);
+        }
+        CliKind::Gemini => {
+            cmd.args(["-p", prompt]);
+            if bypass_perms && !read_only {
+                cmd.arg("--yolo");
+            }
             if let Some(m) = model {
                 cmd.args(["--model", m]);
             }
         }
     }
-    let out = cmd
-        .output()
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some(ref p) = mcp_cfg_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err).with_context(|| format!("failed launching local CLI subagent '{program}'"));
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_buf = Arc::new(parking_lot::Mutex::new(String::new()));
+    let stderr_buf = Arc::new(parking_lot::Mutex::new(String::new()));
+
+    let out_task = stdout_pipe.map(|pipe| {
+        let st = state.clone();
+        let tid = agent_id.to_string();
+        let buf = stdout_buf.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(pipe).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                st.bg_tasks.push_line(&tid, line.clone());
+                let mut g = buf.lock();
+                if g.len() < 256 * 1024 {
+                    g.push_str(&line);
+                    g.push('\n');
+                }
+            }
+        })
+    });
+    let err_task = stderr_pipe.map(|pipe| {
+        let st = state.clone();
+        let tid = agent_id.to_string();
+        let buf = stderr_buf.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(pipe).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                st.bg_tasks.push_line(&tid, format!("[stderr] {line}"));
+                let mut g = buf.lock();
+                if g.len() < 128 * 1024 {
+                    g.push_str(&line);
+                    g.push('\n');
+                }
+            }
+        })
+    });
+
+    let wait_res = if cli_timeout_secs > 0 {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(cli_timeout_secs),
+            child.wait(),
+        )
         .await
-        .with_context(|| format!("failed launching local CLI subagent '{program}'"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    if !out.status.success() && stdout.trim().is_empty() {
-        bail!("CLI subagent exited with {:?}: {stderr}", out.status.code());
+        {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = child.kill().await;
+                if let Some(ref p) = mcp_cfg_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                bail!("CLI subagent '{program}' timed out after {cli_timeout_secs}s");
+            }
+        }
+    } else {
+        child.wait().await
+    };
+
+    if let Some(h) = out_task {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+    }
+    if let Some(h) = err_task {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+    }
+    if let Some(ref p) = mcp_cfg_path {
+        let _ = std::fs::remove_file(p);
+    }
+
+    let status = wait_res.with_context(|| format!("failed waiting on CLI subagent '{program}'"))?;
+    let stdout = stdout_buf.lock().clone();
+    let stderr = stderr_buf.lock().clone();
+    if !status.success() && stdout.trim().is_empty() {
+        bail!("CLI subagent exited with {:?}: {stderr}", status.code());
     }
     Ok(stdout)
 }
@@ -666,22 +1188,22 @@ async fn resolve_backend(
 ) -> Result<ResolvedBackend> {
     let pref = pref.trim().to_lowercase();
 
-    if pref == "agy" {
-        let bin = find_binary(&["agy.exe", "agy"]).context("`agy` CLI not found on PATH")?;
-        return Ok(ResolvedBackend::Cli {
-            program: bin,
-            kind: CliKind::Agy,
-            model: model_override.map(|s| s.to_string()),
-        });
-    }
-    if pref == "openclaude" {
-        let bin = find_binary(&["openclaude.cmd", "openclaude"])
-            .context("`openclaude` CLI not found on PATH")?;
-        return Ok(ResolvedBackend::Cli {
-            program: bin,
-            kind: CliKind::OpenClaude,
-            model: model_override.map(|s| s.to_string()),
-        });
+    for (name, bin, kind) in [
+        ("agy", "agy", CliKind::Agy),
+        ("openclaude", "openclaude", CliKind::OpenClaude),
+        ("claude", "claude", CliKind::Claude),
+        ("codex", "codex", CliKind::Codex),
+        ("gemini", "gemini", CliKind::Gemini),
+    ] {
+        if pref == name {
+            let p = find_in_path(bin)
+                .with_context(|| format!("`{bin}` CLI not found on PATH"))?;
+            return Ok(ResolvedBackend::Cli {
+                program: p.to_string_lossy().into_owned(),
+                kind,
+                model: model_override.map(|s| s.to_string()),
+            });
+        }
     }
 
     // Explicit configured API base URL
@@ -751,24 +1273,25 @@ async fn resolve_backend(
                 label: "OpenAI API".into(),
             });
         }
-        if let Some(bin) = find_binary(&["agy.exe", "agy"]) {
-            return Ok(ResolvedBackend::Cli {
-                program: bin,
-                kind: CliKind::Agy,
-                model: model_override.map(|s| s.to_string()),
-            });
-        }
-        if let Some(bin) = find_binary(&["openclaude.cmd", "openclaude"]) {
-            return Ok(ResolvedBackend::Cli {
-                program: bin,
-                kind: CliKind::OpenClaude,
-                model: model_override.map(|s| s.to_string()),
-            });
+        for (bin, kind) in [
+            ("agy", CliKind::Agy),
+            ("openclaude", CliKind::OpenClaude),
+            ("claude", CliKind::Claude),
+            ("codex", CliKind::Codex),
+            ("gemini", CliKind::Gemini),
+        ] {
+            if let Some(p) = find_in_path(bin) {
+                return Ok(ResolvedBackend::Cli {
+                    program: p.to_string_lossy().into_owned(),
+                    kind,
+                    model: model_override.map(|s| s.to_string()),
+                });
+            }
         }
     }
 
     bail!(
-        "no Agent subagent backend available. Start 9Router (localhost:20128) or Ollama, set `agent.api_base_url` + `agent.api_key` in config.toml, or export GEMINI_API_KEY / OPENAI_API_KEY."
+        "no Agent subagent backend available. Start 9Router (localhost:20128) or Ollama, set `agent.api_base_url` + `agent.api_key` in config.toml, export GEMINI_API_KEY / OPENAI_API_KEY, or install `agy` / `openclaude` / `claude` / `codex` / `gemini` CLI."
     )
 }
 
@@ -823,21 +1346,14 @@ fn pick_model(override_m: Option<&str>, cfg_default: &str, detected: &str) -> St
     detected.to_string()
 }
 
-fn find_binary(names: &[&str]) -> Option<String> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        for n in names {
-            let p = dir.join(n);
-            if p.is_file() {
-                return Some(p.to_string_lossy().into_owned());
-            }
-        }
-    }
-    None
-}
-
 async fn create_git_worktree(repo_cwd: &Path) -> Result<(PathBuf, String)> {
-    let top_out = Command::new("git")
+    let mut top_cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        top_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let top_out = top_cmd
         .current_dir(repo_cwd)
         .args(["rev-parse", "--show-toplevel"])
         .output()
@@ -851,7 +1367,13 @@ async fn create_git_worktree(repo_cwd: &Path) -> Result<(PathBuf, String)> {
     let wt_dir = top.join(".worktrees").join(&branch);
     std::fs::create_dir_all(wt_dir.parent().unwrap_or(&top))?;
 
-    let add = Command::new("git")
+    let mut add_cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        add_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let add = add_cmd
         .current_dir(&top)
         .args([
             "worktree",
@@ -869,4 +1391,38 @@ async fn create_git_worktree(repo_cwd: &Path) -> Result<(PathBuf, String)> {
         );
     }
     Ok((dunce::canonicalize(&wt_dir).unwrap_or(wt_dir), branch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vision_helpers_extract_detect_and_strip_image_messages() {
+        let raw = json!({
+            "content": [
+                { "type": "text", "text": "screen captured" },
+                { "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=" }
+            ]
+        });
+        let imgs = extract_vision_images(&raw);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].0, "image/png");
+        assert_eq!(imgs[0].1, "iVBORw0KGgo=");
+
+        let mut msgs = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "screenshot" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" } }
+                ]
+            }),
+        ];
+        assert!(has_vision_messages(&msgs));
+        strip_vision_messages(&mut msgs);
+        assert!(!has_vision_messages(&msgs));
+        assert_eq!(msgs.len(), 1);
+    }
 }

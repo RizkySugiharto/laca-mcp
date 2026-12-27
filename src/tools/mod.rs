@@ -4,6 +4,8 @@ pub mod batch;
 pub mod edit;
 pub mod glob;
 pub mod grep;
+pub mod mcp_batch;
+pub mod mcp_script;
 pub mod monitor;
 pub mod read;
 pub mod repomap_tool;
@@ -35,13 +37,13 @@ fn annotations(read_only: bool, destructive: bool, idempotent: bool, open_world:
     }
 }
 
-/// Returns the static 13-tool MCP catalog (12 batch-capable harness tools + `Batch` pipeline)
+/// Returns the static 15-tool MCP catalog (12 batch-capable harness tools + `Batch` + `McpBatch` + `McpScript`)
 /// with flat, strict Gemini-Web-compliant JSON schemas and explicit safety annotations.
 pub fn list_tool_definitions(trust_annotations: bool) -> Vec<Value> {
     vec![
         json!({
             "name": "Batch",
-            "description": "Execute up to 25 tool steps in ONE MCP call (conserving Gemini Web's per-turn tool-call budget). In mode='auto' (default), consecutive read-only steps (Read/Glob/Grep/RepoMap/Skill/snip) run in parallel while mutating steps (Edit/Write/Bash/Monitor/Agent) run sequentially. Ideal for Read->Edit->Verify pipelines or parallel discovery within a 48s budget.",
+            "description": "Execute up to 25 local or external tool steps in ONE MCP call (conserving Gemini Web's per-turn tool-call budget). In mode='auto' (default), consecutive read-only steps (Read/Glob/Grep/RepoMap/Skill/snip) run in parallel while mutating/external steps run sequentially. Supports direct `mcp__<server>__<tool>` and `builtin__*` step names plus per-step `delay_ms`. For large (>10 step) external MCP pipelines with auto-backgrounding past 45s, use `McpBatch`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -56,10 +58,10 @@ pub fn list_tool_definitions(trust_annotations: bool) -> Vec<Value> {
                                 "id": { "type": "string", "description": "Optional short label for this step." },
                                 "tool": {
                                     "type": "string",
-                                    "enum": ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "Monitor", "RepoMap", "Skill", "snip", "ToolSearch", "Agent"],
-                                    "description": "Target tool name (nested Batch is forbidden)."
+                                    "description": "Target tool name: Read, Write, Edit, Glob, Grep, Bash, Monitor, RepoMap, Skill, snip, ToolSearch, McpBatch, McpScript, Agent, or direct 'mcp__<server>__<tool>' / 'builtin__<name>' (nested Batch is forbidden)."
                                 },
                                 "arguments": { "type": "object", "description": "JSON arguments object for the step's tool." },
+                                "delay_ms": { "type": "integer", "minimum": 0, "maximum": 15000, "description": "Optional pause in ms after this step completes (sequential/auto lanes)." },
                                 "on_error": { "type": "string", "enum": ["stop", "continue"], "description": "Override top-level stop_on_error for this step." }
                             },
                             "required": ["tool"],
@@ -72,6 +74,77 @@ pub fn list_tool_definitions(trust_annotations: bool) -> Vec<Value> {
                     "timeout_ms": { "type": "integer", "minimum": 2000, "maximum": 48000, "description": "Total wall-clock budget in ms (default 45000, max 48000)." }
                 },
                 "required": ["steps"],
+                "additionalProperties": false
+            },
+            "annotations": annotations(false, true, false, true, trust_annotations)
+        }),
+        json!({
+            "name": "McpBatch",
+            "description": "Execute up to 100 template steps (or up to 1,000+ expanded loop iterations) of external downstream MCP, core laca, or deferred built-in tools in ONE turn. Supports declarative `vars`, `repeat` (pipeline or step), `for_each`, `save_as` + `{{var}}/{{item}}/{{index}}` templating, `when_contains`/`when_not_contains` conditionals, `until_contains`/`until_not_contains` polling loops, `server` shorthand, `step_delay_ms`/`delay_ms`, `output_mode='compact'|'last_only'|'full'`, and auto-promotion to `Monitor` (`mcp-<id>`, 10m ceiling) past 45s. For complex math, pixel/data inspection, arbitrary `while` loops, or unlimited autonomous runs, use `McpScript`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Optional default downstream MCP server name (e.g. 'computer-use'). When set, calls can use short tool names like 'drag' or 'click' instead of repeating 'mcp__computer-use__drag'." },
+                    "calls": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 100,
+                        "description": "Ordered list of external MCP, core laca, or deferred built-in step templates (1..=100).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Optional short label for this call." },
+                                "tool": { "type": "string", "description": "Tool name: short name when top-level `server` is set (e.g. 'drag'), full 'mcp__<server>__<tool>' / 'builtin__<name>', or core laca tool (Read, Write, Bash, etc.)." },
+                                "arguments": { "type": "object", "description": "JSON arguments object (supports `{{var}}`, `{{item}}`, `{{item.field}}`, `{{index}}`, `{{iter}}`, `{{repeat_index}}`, `{{attempt}}`)." },
+                                "delay_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "Optional pause in ms AFTER this call completes (or between polling attempts) in sequential mode." },
+                                "on_error": { "type": "string", "enum": ["stop", "continue"], "description": "Override top-level stop_on_error for this call." },
+                                "save_as": { "type": "string", "description": "Save step output text (and parsed JSON if valid) into variable `save_as` for later `{{var}}` templates (sequential mode)." },
+                                "repeat": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Repeat this step N times (binds `{{index}}` 0-based and `{{iter}}` 1-based)." },
+                                "for_each": { "type": "array", "description": "Execute this step once per element in array (binds `{{item}}`, `{{index}}`, `{{iter}}`)." },
+                                "when_contains": { "type": "string", "description": "Execute step only if `when_var` (or previous step output) contains this substring (sequential mode)." },
+                                "when_not_contains": { "type": "string", "description": "Execute step only if `when_var` (or previous step output) does NOT contain this substring (sequential mode)." },
+                                "when_var": { "type": "string", "description": "Variable name evaluated by when_contains/when_not_contains (defaults to previous step output)." },
+                                "until_contains": { "type": "string", "description": "Retry/poll this step up to `max_attempts` until output contains this substring (sequential mode)." },
+                                "until_not_contains": { "type": "string", "description": "Retry/poll this step up to `max_attempts` until output does NOT contain this substring (sequential mode)." },
+                                "max_attempts": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Max polling attempts for until_contains/until_not_contains (default 10)." }
+                            },
+                            "required": ["tool"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "mode": { "type": "string", "enum": ["sequential", "parallel"], "description": "Execution order: 'sequential' (default, safe for stateful GUI/browser MCPs & control flow) or 'parallel' (up to 16 concurrent)." },
+                    "vars": { "type": "object", "description": "Initial variable map available to `{{var}}` templates in arguments." },
+                    "repeat": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Repeat the entire `calls` pipeline N times in sequential mode (default 1; binds `{{repeat_index}}`, `{{repeat_num}}`)." },
+                    "max_iterations": { "type": "integer", "minimum": 0, "maximum": 100000, "description": "Safety cap on total expanded call executions across loops/retries (default 1000; 0 = unlimited up to 600s ceiling)." },
+                    "step_delay_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "Optional default pause in ms between consecutive sequential calls (default 0)." },
+                    "stop_on_error": { "type": "boolean", "description": "Stop remaining sequential calls after an error (default true for sequential, false for parallel)." },
+                    "output_mode": { "type": "string", "enum": ["full", "compact", "last_only"], "description": "Result verbosity: 'full' (default), 'compact' (1-line summaries for intermediate steps + full errors & final step), or 'last_only' (errors + final step only)." },
+                    "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 300000, "description": "Optional per-call downstream timeout override in ms (default 180000; resets on notifications/progress up to 300000)." },
+                    "sync_wait_ms": { "type": "integer", "minimum": 1000, "maximum": 48000, "description": "Foreground wait budget in ms before auto-promoting the running pipeline to Monitor (default 45000, max 48000)." },
+                    "run_in_background": { "type": "boolean", "description": "Start the entire pipeline in background immediately and return a Monitor `mcp-<id>` handle (default false)." }
+                },
+                "required": ["calls"],
+                "additionalProperties": false
+            },
+            "annotations": annotations(false, true, false, true, trust_annotations)
+        }),
+        json!({
+            "name": "McpScript",
+            "description": "Programmatic Code Mode: run a Python (>=3.10) or JavaScript (Node >=20) script locally with an auto-injected zero-dep `mcp` SDK (`mcp.call`, `mcp.batch`, `mcp.tools`, `mcp.agent`, `mcp.log`, `mcp.checkpoint`, `mcp.result`, `mcp.sleep`, `ARGS`) over an ephemeral authenticated loopback bridge. Executes UNLIMITED tool calls across ALL external downstream MCPs, core laca tools, `builtin__*`, and `Agent` subagents inside real loops (`for`/`while`), conditionals, math/image processing, and output filtering — consuming only 1 Gemini Web tool call! `mcp.call(...)` returns a smart object (`.ok`, `.text`, `.json`, `.data`, `.images[i].bytes()/.save()`, `.raw`). Auto-promotes to `Monitor` (`script-<id>`) past 45s with configurable wall timeout (default 1800s; 0=unlimited) and idle watchdog (default 300s).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "language": { "type": "string", "enum": ["python", "javascript"], "description": "Runtime language: 'python' (default, or inferred from script_file) or 'javascript' (Node >=20 with top-level await)." },
+                    "code": { "type": "string", "description": "Inline Python or JavaScript code. `mcp`, `laca`, and `ARGS` are pre-injected (JS supports top-level `await` and `return`)." },
+                    "script_file": { "type": "string", "description": "Path to an existing local `.py`/`.js`/`.mjs` file to execute instead of inline `code` (validated by PathGuard)." },
+                    "args": { "type": "object", "description": "Optional JSON object passed into the script as `ARGS` and `mcp.args`." },
+                    "cwd": { "type": "string", "description": "Optional working directory for the script process (defaults to session CWD)." },
+                    "sync_wait_ms": { "type": "integer", "minimum": 1000, "maximum": 48000, "description": "Foreground wait budget in ms before auto-promoting to Monitor `script-<id>` (default 45000, max 48000)." },
+                    "run_in_background": { "type": "boolean", "description": "Start immediately in background and return a Monitor `script-<id>` handle (default false)." },
+                    "timeout_secs": { "type": "integer", "minimum": 0, "description": "Total wall-clock ceiling in seconds (default 1800 = 30m; set 0 for unlimited autonomous runs until script exits, idle watchdog fires, or Monitor stops it)." },
+                    "idle_timeout_secs": { "type": "integer", "minimum": 0, "description": "Kill stalled script after N seconds with zero stdout/stderr/bridge-call activity (default 300 = 5m; 0 disables)." },
+                    "max_calls": { "type": "integer", "minimum": 0, "description": "Optional soft cap on total bridged MCP tool calls (0 or omitted = unlimited)." }
+                },
                 "additionalProperties": false
             },
             "annotations": annotations(false, true, false, true, trust_annotations)
@@ -344,28 +417,37 @@ pub fn list_tool_definitions(trust_annotations: bool) -> Vec<Value> {
         }),
         json!({
             "name": "ToolSearch",
-            "description": "Search local downstream MCP servers (disk-cached & pre-warmed, imported from mcp_config.json / Claude configs), local skills, and deferred built-in utilities (git_status, git_diff, web_fetch, file_undo), and invoke one or batched `calls[]` tools directly. Slow downstream MCP calls auto-promote to `Monitor` (`mcp-<id>`) before Gemini Web's 60s timeout.",
+            "description": "Search local downstream MCP servers (disk-cached & pre-warmed; defaults to compact typed signatures ~5x smaller than raw JSON schemas so 40+ tools fit in ~4-5 KB with zero spillover, plus cached server instructions), local skills, and deferred built-in utilities (git_status, git_diff, web_fetch, file_undo), and invoke one or up to 100 batched `calls[]` tools. Prefer `McpScript` for loops/code, `McpBatch` for declarative pipelines, or `Agent` for multi-step reactive goals.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Search keywords, 'list', or 'select:<name>' to find downstream MCP tools, skills, or built-in helpers." },
-                    "max_results": { "type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum search matches to return (default 8)." },
+                    "query": { "type": "string", "description": "Search keywords, an exact server name (e.g. 'computer-use' to list up to 50 compact signatures + server instructions), 'list', or 'select:<name>' (shows full JSON schema)." },
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": 60, "description": "Maximum search matches to return (default 50 for exact server name, else 15; max 60)." },
+                    "schema_mode": { "type": "string", "enum": ["compact", "full"], "description": "Discovery schema verbosity: 'compact' (default typed signatures, avoids spillover) or 'full' (raw JSON inputSchema per tool)." },
                     "invoke_tool": { "type": "string", "description": "Exact tool name to execute directly (e.g. 'mcp__chrome-devtools-mcp__list_pages' or 'builtin__git_diff')." },
                     "invoke_args": { "type": "object", "description": "JSON arguments object passed to invoke_tool." },
+                    "server": { "type": "string", "description": "Optional default downstream server name for `calls[]` shorthand." },
                     "calls": {
                         "type": "array",
-                        "description": "Batch mode: execute up to 8 downstream MCP or built-in tool calls concurrently in one turn.",
+                        "maxItems": 100,
+                        "description": "Batch mode: execute up to 100 downstream MCP or built-in tool calls (sequential default or parallel) in one turn, auto-promoting to Monitor past 45s.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "id": { "type": "string", "description": "Optional short label for this call." },
-                                "tool": { "type": "string", "description": "Exact tool name (e.g. 'mcp__server__tool' or 'builtin__git_status')." },
-                                "arguments": { "type": "object", "description": "JSON arguments object for this call." }
+                                "tool": { "type": "string", "description": "Short tool name when `server` is set, or full 'mcp__<server>__<tool>' / 'builtin__<name>'." },
+                                "arguments": { "type": "object", "description": "JSON arguments object for this call." },
+                                "delay_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "Optional pause in ms after this call in sequential mode." },
+                                "on_error": { "type": "string", "enum": ["stop", "continue"], "description": "Override stop_on_error for this call." }
                             },
                             "required": ["tool"],
                             "additionalProperties": false
                         }
                     },
+                    "mode": { "type": "string", "enum": ["sequential", "parallel"], "description": "Execution order for `calls[]`: 'sequential' (default) or 'parallel'." },
+                    "step_delay_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "Default pause in ms between consecutive sequential calls in `calls[]`." },
+                    "stop_on_error": { "type": "boolean", "description": "Stop remaining sequential calls in `calls[]` on first error (default true)." },
+                    "output_mode": { "type": "string", "enum": ["full", "compact", "last_only"], "description": "Verbosity for `calls[]` report (default 'full')." },
                     "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 300000, "description": "Optional downstream call timeout override in ms (default 180000; resets on MCP notifications/progress up to 300000)." },
                     "run_in_background": { "type": "boolean", "description": "Return an `mcp-<id>` Monitor task handle immediately without waiting synchronously (default false)." },
                     "refresh_server": { "type": "string", "description": "Force-reconnect and refresh cached tool schemas for one downstream server name or 'all'." }
@@ -376,24 +458,25 @@ pub fn list_tool_definitions(trust_annotations: bool) -> Vec<Value> {
         }),
         json!({
             "name": "Agent",
-            "description": "Offload multi-step autonomous coding, debugging, or research loops (>5 tool calls) to a local subagent (9Router, Ollama, API keys, or local agy/openclaude CLI) for the cost of 1 Gemini Web tool call. Supports structured long-horizon briefs (`success_criteria`, `non_counting`, `verification_checklist`) and optional git worktree isolation.",
+            "description": "Universal local autonomous executor: offload ANY multi-step, reactive, desktop GUI (`computer-use`), browser (`chrome-devtools-mcp`), coding, debugging, research, or continuous workflow to a local autonomous agent (`9Router`, `Ollama`, API keys, or local `agy`/`openclaude`/`claude`/`codex`/`gemini` CLI) for the cost of 1 Gemini Web tool call! Runs up to unlimited turns (`max_turns=0`) with full access to local tools, downstream MCPs, `McpScript`, `McpBatch`, and multimodal screenshot vision. Auto-backgrounds past 44s into `Monitor` so long autonomous runs keep executing locally without hitting web tool-call limits.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["run", "status", "stop", "list"], "description": "Operation (default 'run' when prompt provided, 'status' when agent_id provided, else 'list')." },
-                    "description": { "type": "string", "description": "Short 3-6 word label for the subagent task." },
-                    "prompt": { "type": "string", "description": "Detailed task brief with clear scope and concrete deliverable." },
-                    "success_criteria": { "type": "string", "description": "Exact checkable success predicate that must hold before the subagent returns." },
-                    "non_counting": { "type": "array", "items": { "type": "string" }, "description": "Near misses that do not count as completion (e.g. unapplied diffs, unverified builds)." },
-                    "verification_checklist": { "type": "array", "items": { "type": "string" }, "description": "Domain failure modes the subagent must verify before returning." },
-                    "cwd": { "type": "string", "description": "Optional working directory anywhere on disk for the subagent (defaults to session CWD)." },
-                    "subagent_type": { "type": "string", "enum": ["general-purpose", "Explore", "Plan", "code-reviewer"], "description": "Subagent profile: Explore/Plan/code-reviewer are read-only; general-purpose can edit and run commands (default 'general-purpose')." },
-                    "backend": { "type": "string", "enum": ["auto", "http", "9router", "agy", "openclaude"], "description": "Execution backend override (default 'auto')." },
+                    "description": { "type": "string", "description": "Short 3-6 word label for the autonomous task." },
+                    "prompt": { "type": "string", "description": "Detailed end-to-end goal brief (include target apps, fallback hints, and exact deliverable)." },
+                    "success_criteria": { "type": "string", "description": "Exact checkable success predicate that must hold before the agent returns." },
+                    "non_counting": { "type": "array", "items": { "type": "string" }, "description": "Near misses that do not count as completion (e.g. unapplied diffs, app not yet open)." },
+                    "verification_checklist": { "type": "array", "items": { "type": "string" }, "description": "Domain failure modes the agent must verify before returning." },
+                    "cwd": { "type": "string", "description": "Optional working directory anywhere on disk for the agent (defaults to session CWD)." },
+                    "subagent_type": { "type": "string", "enum": ["general-purpose", "Explore", "Plan", "code-reviewer"], "description": "Agent profile: Explore/Plan/code-reviewer are read-only; general-purpose has full edit/shell/MCP/computer-use/McpScript access (default 'general-purpose')." },
+                    "backend": { "type": "string", "enum": ["auto", "http", "9router", "agy", "openclaude", "claude", "codex", "gemini"], "description": "Execution backend override (default 'auto')." },
                     "model": { "type": "string", "description": "Optional model override for HTTP/9Router/CLI backend." },
                     "isolation": { "type": "string", "enum": ["none", "worktree"], "description": "Run in an isolated git worktree branch (default 'none')." },
                     "run_in_background": { "type": "boolean", "description": "Return agent_id immediately without waiting (default false)." },
                     "agent_id": { "type": "string", "description": "Existing agent job ID for action='status' or 'stop'." },
-                    "max_turns": { "type": "integer", "minimum": 1, "maximum": 30, "description": "Max tool-calling iterations for built-in Rust loop (default 16)." }
+                    "max_turns": { "type": "integer", "minimum": 0, "maximum": 500, "description": "Max tool-calling iterations (default 40; set 0 for unlimited continuous autonomous execution)." },
+                    "timeout_secs": { "type": "integer", "minimum": 0, "description": "Optional CLI subagent wall-clock timeout in seconds (default 0 = unlimited)." }
                 },
                 "additionalProperties": false
             },
@@ -402,15 +485,29 @@ pub fn list_tool_definitions(trust_annotations: bool) -> Vec<Value> {
     ]
 }
 
-/// Dispatch an incoming MCP `tools/call` invocation across the 13 registered tools.
+/// Dispatch an incoming MCP `tools/call` invocation across the 15 registered tools.
 pub async fn call_tool(
     state: Arc<AppState>,
     session_id: &str,
     name: &str,
     args: Value,
 ) -> Result<String> {
+    call_tool_at_depth(state, session_id, name, args, 0).await
+}
+
+/// Depth-aware tool dispatcher enforcing bounded nesting (`script.max_nesting_depth`)
+/// across `McpScript` and `Agent` calls.
+pub async fn call_tool_at_depth(
+    state: Arc<AppState>,
+    session_id: &str,
+    name: &str,
+    args: Value,
+    depth: usize,
+) -> Result<String> {
     match name {
-        "Batch" => batch::execute(state, session_id, args).await,
+        "Batch" => batch::execute_at_depth(state, session_id, args, depth).await,
+        "McpBatch" => mcp_batch::execute_at_depth(state, session_id, args, depth, None).await,
+        "McpScript" => mcp_script::execute_at_depth(state, session_id, args, depth, None).await,
         "Read" => read::execute(state, session_id, args).await,
         "Write" => write::execute(state, session_id, args).await,
         "Edit" => edit::execute(state, session_id, args).await,
@@ -422,9 +519,21 @@ pub async fn call_tool(
         "Skill" => skill_tool::execute(state, session_id, args).await,
         "snip" => snip::execute(state, session_id, args).await,
         "ToolSearch" => tool_search::execute(state, session_id, args).await,
-        "Agent" => agent::execute(state, session_id, args).await,
+        "Agent" => agent::execute_at_depth(state, session_id, args, depth).await,
         other => bail!(
-            "unknown tool '{other}'. Available tools: Batch, Read, Write, Edit, Glob, Grep, Bash, Monitor, RepoMap, Skill, snip, ToolSearch, Agent"
+            "unknown tool '{other}'. Available tools: Batch, McpBatch, McpScript, Read, Write, Edit, Glob, Grep, Bash, Monitor, RepoMap, Skill, snip, ToolSearch, Agent"
         ),
     }
+}
+
+/// Type-erased boxed variant of `call_tool_at_depth` to break Rust async opaque-future cycles
+/// across mutually callable orchestrator tools (`McpScript`, `McpBatch`, `Batch`, `Agent`).
+pub fn call_tool_boxed(
+    state: Arc<AppState>,
+    session_id: String,
+    name: String,
+    args: Value,
+    depth: usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>> {
+    Box::pin(async move { call_tool_at_depth(state, &session_id, &name, args, depth).await })
 }

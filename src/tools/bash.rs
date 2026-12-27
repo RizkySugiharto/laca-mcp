@@ -513,6 +513,7 @@ pub fn spawn_shell_task(
         TaskKind::Shell => "sh",
         TaskKind::Agent => "ag",
         TaskKind::Mcp => "mcp",
+        TaskKind::Script => "script",
     };
     let (task_id, notify) = state
         .bg_tasks

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_BATCH_STEPS: usize = 25;
+const MAX_BATCH_STEP_DELAY_MS: u64 = 15_000;
 const MAX_BATCH_TIMEOUT_MS: u64 = 48_000;
 const MAX_BATCH_OUTPUT_CHARS: usize = 24_000;
 
@@ -18,6 +19,8 @@ struct BatchStep {
     tool: String,
     #[serde(default = "default_args")]
     arguments: Value,
+    /// Optional pause in ms AFTER this step completes (0..=15000, sequential/auto lanes).
+    delay_ms: Option<u64>,
     on_error: Option<String>,
 }
 
@@ -56,41 +59,57 @@ fn is_read_only_tool(tool: &str) -> bool {
 }
 
 pub async fn execute(state: Arc<AppState>, session_id: &str, raw_args: Value) -> Result<String> {
-    execute_inner(state, session_id, raw_args, true, None, dispatch_leaf_with_agent).await
+    execute_at_depth(state, session_id, raw_args, 0).await
 }
 
-/// Subagent-scoped Batch execution: restricts steps to `allowed_tools` and has zero static or
-/// runtime path to `Agent` (enforcing no-recursive-subagent at the type level).
+pub async fn execute_at_depth(
+    state: Arc<AppState>,
+    session_id: &str,
+    raw_args: Value,
+    depth: usize,
+) -> Result<String> {
+    execute_inner(state, session_id, raw_args, true, None, depth).await
+}
+
+/// Subagent-scoped Batch execution: restricts steps to `allowed_tools` and forwards bounded
+/// nesting `depth` for `Agent` / `McpScript` calls.
 pub async fn execute_scoped(
     state: Arc<AppState>,
     session_id: &str,
     raw_args: Value,
     allowed_tools: &[&str],
 ) -> Result<String> {
+    execute_scoped_at_depth(state, session_id, raw_args, allowed_tools, usize::MAX).await
+}
+
+pub async fn execute_scoped_at_depth(
+    state: Arc<AppState>,
+    session_id: &str,
+    raw_args: Value,
+    allowed_tools: &[&str],
+    depth: usize,
+) -> Result<String> {
     let allowed: Vec<String> = allowed_tools.iter().map(|s| (*s).to_string()).collect();
+    let allow_agent = allowed.iter().any(|a| a == "Agent");
     execute_inner(
         state,
         session_id,
         raw_args,
-        false,
+        allow_agent,
         Some(allowed),
-        dispatch_leaf_no_agent,
+        depth,
     )
     .await
 }
 
-async fn execute_inner<F, Fut>(
+async fn execute_inner(
     state: Arc<AppState>,
     session_id: &str,
     raw_args: Value,
     allow_agent: bool,
     allowed_tools: Option<Vec<String>>,
-    dispatcher: F,
-) -> Result<String>
-where
-    F: Fn(Arc<AppState>, String, String, Value) -> Fut + Copy + Send + Sync,
-    Fut: std::future::Future<Output = Result<String>> + Send,
-{
+    depth: usize,
+) -> Result<String> {
     let args: BatchArgs = serde_json::from_value(raw_args).context("invalid Batch arguments")?;
     if args.steps.is_empty() {
         bail!("Batch requires at least 1 step in 'steps'");
@@ -116,14 +135,18 @@ where
                 idx + 1
             );
         }
-        if let Some(ref allow) = allowed_tools
-            && !allow.iter().any(|a| a == &step.tool)
-        {
-            bail!(
-                "step #{} invokes '{}': not permitted in this subagent profile",
-                idx + 1,
-                step.tool
-            );
+        if let Some(ref allow) = allowed_tools {
+            let is_direct_external =
+                step.tool.starts_with("mcp__") || step.tool.starts_with("builtin__");
+            let permitted = allow.iter().any(|a| a == &step.tool)
+                || (is_direct_external && allow.iter().any(|a| a == "ToolSearch"));
+            if !permitted {
+                bail!(
+                    "step #{} invokes '{}': not permitted in this subagent profile",
+                    idx + 1,
+                    step.tool
+                );
+            }
         }
     }
 
@@ -165,7 +188,7 @@ where
         let futs = args.steps.into_iter().enumerate().map(|(idx, step)| {
             let st = state.clone();
             let sid = session_id.to_string();
-            async move { run_step(st, &sid, idx, step, deadline, dispatcher).await }
+            async move { run_step(st, &sid, idx, step, deadline, allow_agent, depth).await }
         });
         outcomes = join_all(futs).await;
     } else {
@@ -189,7 +212,7 @@ where
                     let st = state.clone();
                     let sid = session_id.to_string();
                     let step = args.steps[idx].clone();
-                    async move { run_step(st, &sid, idx, step, deadline, dispatcher).await }
+                    async move { run_step(st, &sid, idx, step, deadline, allow_agent, depth).await }
                 });
                 let batch_res = join_all(futs).await;
                 let mut should_stop = false;
@@ -214,12 +237,15 @@ where
                 }
             } else {
                 let step = args.steps[i].clone();
+                let step_delay_ms = step.delay_ms.unwrap_or(0).min(MAX_BATCH_STEP_DELAY_MS);
                 let step_policy = step
                     .on_error
                     .as_deref()
                     .unwrap_or(if stop_on_error { "stop" } else { "continue" })
                     .to_string();
-                let res = run_step(state.clone(), session_id, i, step, deadline, dispatcher).await;
+                let res =
+                    run_step(state.clone(), session_id, i, step, deadline, allow_agent, depth)
+                        .await;
                 let failed = !res.ok;
                 let idx1 = res.index + 1;
                 let tname = res.tool.clone();
@@ -230,6 +256,13 @@ where
                         "stopped after step {idx1}/{total} ({tname}) failed"
                     ));
                     break;
+                }
+                if step_delay_ms > 0 && i < total {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let pause = rem.min(Duration::from_millis(step_delay_ms));
+                    if !pause.is_zero() {
+                        tokio::time::sleep(pause).await;
+                    }
                 }
             }
         }
@@ -268,18 +301,15 @@ where
     ))
 }
 
-async fn run_step<F, Fut>(
+async fn run_step(
     state: Arc<AppState>,
     session_id: &str,
     index: usize,
     step: BatchStep,
     deadline: tokio::time::Instant,
-    dispatcher: F,
-) -> StepOutcome
-where
-    F: Fn(Arc<AppState>, String, String, Value) -> Fut + Copy + Send + Sync,
-    Fut: std::future::Future<Output = Result<String>> + Send,
-{
+    allow_agent: bool,
+    depth: usize,
+) -> StepOutcome {
     let label = step
         .id
         .clone()
@@ -324,8 +354,59 @@ where
                 format!("step timed out after {rem_ms}ms remaining Batch budget"),
             ),
         }
+    } else if tool_name == "McpBatch" {
+        let exec_fut = tools::mcp_batch::execute_at_depth(
+            state,
+            session_id,
+            args,
+            depth,
+            Some(inner_cap),
+        );
+        match tokio::time::timeout(rem, exec_fut).await {
+            Ok(Ok(out)) => (true, out),
+            Ok(Err(err)) => (false, format!("{err:#}")),
+            Err(_) => (
+                false,
+                format!("step timed out after {rem_ms}ms remaining Batch budget"),
+            ),
+        }
+    } else if tool_name == "McpScript" {
+        let exec_fut = Box::pin(tools::mcp_script::execute_at_depth(
+            state,
+            session_id,
+            args,
+            depth,
+            Some(inner_cap),
+        ));
+        match tokio::time::timeout(rem, exec_fut).await {
+            Ok(Ok(out)) => (true, out),
+            Ok(Err(err)) => (false, format!("{err:#}")),
+            Err(_) => (
+                false,
+                format!("step timed out after {rem_ms}ms remaining Batch budget"),
+            ),
+        }
+    } else if tool_name.starts_with("mcp__") || tool_name.starts_with("builtin__") {
+        let wrapped = json!({
+            "invoke_tool": tool_name,
+            "invoke_args": args,
+        });
+        let exec_fut = tools::tool_search::execute_with_sync_cap(
+            state,
+            session_id,
+            wrapped,
+            Some(inner_cap),
+        );
+        match tokio::time::timeout(rem, exec_fut).await {
+            Ok(Ok(out)) => (true, out),
+            Ok(Err(err)) => (false, format!("{err:#}")),
+            Err(_) => (
+                false,
+                format!("step timed out after {rem_ms}ms remaining Batch budget"),
+            ),
+        }
     } else {
-        let exec_fut = dispatcher(state, session_id.to_string(), tool_name.clone(), args);
+        let exec_fut = dispatch_leaf(state, session_id, &tool_name, args, allow_agent, depth);
         match tokio::time::timeout(rem, exec_fut).await {
             Ok(Ok(out)) => (true, out),
             Ok(Err(err)) => (false, format!("{err:#}")),
@@ -346,38 +427,40 @@ where
     }
 }
 
-async fn dispatch_leaf_no_agent(
+async fn dispatch_leaf(
     state: Arc<AppState>,
-    session_id: String,
-    name: String,
+    session_id: &str,
+    name: &str,
     args: Value,
+    allow_agent: bool,
+    depth: usize,
 ) -> Result<String> {
-    match name.as_str() {
-        "Read" => tools::read::execute(state, &session_id, args).await,
-        "Write" => tools::write::execute(state, &session_id, args).await,
-        "Edit" => tools::edit::execute(state, &session_id, args).await,
-        "Glob" => tools::glob::execute(state, &session_id, args).await,
-        "Grep" => tools::grep::execute(state, &session_id, args).await,
-        "Bash" => tools::bash::execute(state, &session_id, args).await,
-        "Monitor" => tools::monitor::execute(state, &session_id, args).await,
-        "RepoMap" => tools::repomap_tool::execute(state, &session_id, args).await,
-        "Skill" => tools::skill_tool::execute(state, &session_id, args).await,
-        "snip" => tools::snip::execute(state, &session_id, args).await,
-        "ToolSearch" => tools::tool_search::execute(state, &session_id, args).await,
+    match name {
+        "Read" => tools::read::execute(state, session_id, args).await,
+        "Write" => tools::write::execute(state, session_id, args).await,
+        "Edit" => tools::edit::execute(state, session_id, args).await,
+        "Glob" => tools::glob::execute(state, session_id, args).await,
+        "Grep" => tools::grep::execute(state, session_id, args).await,
+        "Bash" => tools::bash::execute(state, session_id, args).await,
+        "Monitor" => tools::monitor::execute(state, session_id, args).await,
+        "RepoMap" => tools::repomap_tool::execute(state, session_id, args).await,
+        "Skill" => tools::skill_tool::execute(state, session_id, args).await,
+        "snip" => tools::snip::execute(state, session_id, args).await,
+        "ToolSearch" => tools::tool_search::execute(state, session_id, args).await,
+        "McpBatch" => {
+            tools::call_tool_boxed(state, session_id.to_string(), "McpBatch".to_string(), args, depth)
+                .await
+        }
+        "McpScript" => {
+            tools::call_tool_boxed(state, session_id.to_string(), "McpScript".to_string(), args, depth)
+                .await
+        }
+        "Agent" if allow_agent => {
+            tools::call_tool_boxed(state, session_id.to_string(), "Agent".to_string(), args, depth)
+                .await
+        }
         other => bail!(
-            "unsupported Batch step tool '{other}'. Allowed inside subagent: Read, Write, Edit, Glob, Grep, Bash, Monitor, RepoMap, Skill, snip, ToolSearch"
+            "unsupported Batch step tool '{other}'. Allowed: Read, Write, Edit, Glob, Grep, Bash, Monitor, RepoMap, Skill, snip, ToolSearch, McpBatch, McpScript, mcp__<server>__<tool>, builtin__*"
         ),
     }
-}
-
-async fn dispatch_leaf_with_agent(
-    state: Arc<AppState>,
-    session_id: String,
-    name: String,
-    args: Value,
-) -> Result<String> {
-    if name == "Agent" {
-        return tools::agent::execute(state, &session_id, args).await;
-    }
-    dispatch_leaf_no_agent(state, session_id, name, args).await
 }

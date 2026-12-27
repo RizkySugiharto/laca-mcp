@@ -113,6 +113,23 @@ pub async fn execute(state: Arc<AppState>, session_id: &str, raw_args: Value) ->
             }
             if let Some(res) = final_result {
                 out.push_str(&format!("\n--- Final Result ---\n{res}\n"));
+            } else if summary.status == crate::state::TaskStatus::Running {
+                let (limit, handoff_at, host, port) = {
+                    let cfg = state.config.read();
+                    (
+                        cfg.server.estimated_web_call_limit,
+                        cfg.server.budget_handoff_at,
+                        cfg.server.host.clone(),
+                        cfg.server.port,
+                    )
+                };
+                let used = state.current_web_tool_call_count(session_id);
+                if limit > 0 && handoff_at > 0 && used >= handoff_at {
+                    out.push_str(&format!(
+                        "\n[laca budget handoff: {used}/~{limit} web calls used in this prompt — task `{}` is still running autonomously on the local machine. STOP polling now and reply to the user with task_id=\"{}\" and local dashboard http://{host}:{port}/. The task will continue running locally to completion, and the user can ask to check status anytime.]\n",
+                        summary.task_id, summary.task_id
+                    ));
+                }
             }
             Ok(out)
         }

@@ -49,10 +49,14 @@ sequenceDiagram
 | `GET` | `/mcp`, `/mcp/v1` | Public | Returns `405 Method Not Allowed` (`Allow: POST, DELETE`) per Google Connected Apps spec |
 | `DELETE` | `/mcp`, `/mcp/v1` | OAuth 2.1 Bearer | Removes `Mcp-Session-Id` session state (`200 OK`) |
 | `GET` | `/` | **Strict loopback only** | Embedded local status dashboard HTML (`403` over tunnels) |
-| `GET` | `/api/local/status` | **Strict loopback only** | JSON snapshot of tunnel state, PIN, active CWDs, skills, tasks, events |
+| `GET` | `/api/local/status` | **Strict loopback only** | JSON snapshot of tunnel state, PIN metadata, active CWDs, skills, tasks, and lightweight event summaries (no payload bytes) |
+| `GET` | `/api/local/events/{id}` | **Strict loopback only** | Lazy-loads bounded (64 KB/payload) request/response JSON details for a single buffered event |
+| `POST` | `/api/local/downstream/refresh` | **Strict loopback only** | Reconnects enabled, non-stopped downstream MCP servers and refreshes tool caches |
+| `POST` | `/api/local/downstream/action` | **Strict loopback only** | Controls a single downstream MCP server (`start`, `stop`, `restart`, `enable`, `disable`); `enable`/`disable` persists in `<data_dir>/downstream_state.json` |
 | `POST` | `/api/local/refresh-skills` | **Strict loopback only** | Re-scans global local skill directories |
-| `POST` | `/api/local/rotate-pin` | **Strict loopback only** | Generates and persists a new 6-digit Setup PIN |
-| `POST` | `/api/local/revoke-all` | **Strict loopback only** | Wipes all active OAuth tokens/codes and rotates the Setup PIN |
+| `POST` | `/api/local/rotate-pin` | **Strict loopback only** | Immediately rotates the 6-digit Approval PIN in memory and resets the mandatory 30s auto-rotation timer |
+| `POST` | `/api/local/oauth/revoke-client` | **Strict loopback only** | Revokes all active tokens and pending auth codes for a single `client_id` without rotating the Approval PIN |
+| `POST` | `/api/local/revoke-all` | **Strict loopback only** | Wipes all active OAuth tokens/codes and rotates the Approval PIN |
 
 ---
 

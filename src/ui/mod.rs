@@ -2,7 +2,7 @@ use crate::mcp::http::AuthorizeQuery;
 use crate::oauth::RegisteredClient;
 use crate::security::is_strict_local_request;
 use crate::state::AppState;
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
@@ -57,7 +57,24 @@ pub async fn api_local_status(
         .take(100)
         .map(|s| json!({ "name": s.name, "source": s.source, "description": s.description }))
         .collect();
-    let clients = state.oauth.list_clients();
+    let token_counts = state.oauth.active_token_counts_by_client();
+    let clients: Vec<Value> = state
+        .oauth
+        .list_clients()
+        .into_iter()
+        .map(|c| {
+            let count = token_counts.get(&c.client_id).copied().unwrap_or(0);
+            json!({
+                "client_id": c.client_id,
+                "client_name": c.client_name,
+                "redirect_uris": c.redirect_uris,
+                "token_endpoint_auth_method": c.token_endpoint_auth_method,
+                "created_at": c.created_at,
+                "active_tokens": count,
+            })
+        })
+        .collect();
+    let pin_snap = state.oauth.pin_snapshot();
     let static_creds = state.oauth.static_client_credentials();
     let events = state.recent_events();
     let tasks = state.bg_tasks.list();
@@ -88,7 +105,10 @@ pub async fn api_local_status(
         "server_name": cfg.server.server_name,
         "local_url": format!("http://{}:{}/mcp", cfg.server.host, cfg.server.port),
         "tunnel": tunnel,
-        "setup_pin": state.oauth.setup_pin(),
+        "setup_pin": pin_snap.pin,
+        "pin_expires_at": pin_snap.expires_at.to_rfc3339(),
+        "pin_remaining_ms": pin_snap.remaining_ms,
+        "pin_interval_secs": pin_snap.interval_secs,
         "static_client": static_creds.map(|(id, secret)| json!({ "client_id": id, "client_secret": secret })),
         "active_tokens": state.oauth.active_token_count(),
         "oauth_clients": clients,
@@ -125,6 +145,33 @@ pub async fn api_local_logs(
         "latest_seq": latest_seq,
     }))
     .into_response()
+}
+
+pub async fn api_local_event_detail(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    if let Err(r) = require_loopback(peer, &headers) {
+        return r;
+    }
+    match state.event_detail(id) {
+        Some((event, detail)) => Json(json!({
+            "ok": true,
+            "event": event,
+            "detail": detail,
+        }))
+        .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "ok": false,
+                "error": "Event not found or evicted from the 200-event buffer.",
+            })),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn api_refresh_downstream(
@@ -173,8 +220,144 @@ pub async fn api_rotate_pin(
         return r;
     }
     match state.oauth.rotate_pin() {
-        Ok(pin) => Json(json!({ "ok": true, "setup_pin": pin })).into_response(),
+        Ok(_) => {
+            let snap = state.oauth.pin_snapshot();
+            Json(json!({
+                "ok": true,
+                "setup_pin": snap.pin,
+                "pin_expires_at": snap.expires_at.to_rfc3339(),
+                "pin_remaining_ms": snap.remaining_ms,
+                "pin_interval_secs": snap.interval_secs,
+            }))
+            .into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RevokeClientRequest {
+    pub client_id: String,
+}
+
+pub async fn api_revoke_client(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<RevokeClientRequest>,
+) -> Response {
+    if let Err(r) = require_loopback(peer, &headers) {
+        return r;
+    }
+    let client_id = req.client_id.trim();
+    if client_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "client_id is required" })),
+        )
+            .into_response();
+    }
+    match state.oauth.revoke_client_tokens(client_id) {
+        Ok(revoked) => {
+            state.record_event(
+                "oauth.admin",
+                format!("revoked {revoked} token(s) for client {client_id}"),
+                None,
+                None,
+                false,
+            );
+            Json(json!({
+                "ok": true,
+                "client_id": client_id,
+                "revoked_tokens": revoked,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DownstreamActionRequest {
+    pub server: String,
+    pub action: String,
+}
+
+pub async fn api_downstream_action(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<DownstreamActionRequest>,
+) -> Response {
+    if let Err(r) = require_loopback(peer, &headers) {
+        return r;
+    }
+    let server = req.server.trim();
+    let action = req.action.trim().to_ascii_lowercase();
+    if server.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "server is required" })),
+        )
+            .into_response();
+    }
+
+    let result: anyhow::Result<Option<usize>> = match action.as_str() {
+        "start" => state.downstream.start_server(server).await.map(Some),
+        "stop" => state.downstream.stop_server(server).await.map(|()| None),
+        "restart" => state.downstream.restart_server(server).await.map(Some),
+        "enable" => state.downstream.set_server_enabled(server, true).await,
+        "disable" => state.downstream.set_server_enabled(server, false).await,
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("unsupported action '{other}'") })),
+            )
+                .into_response();
+        }
+    };
+
+    match result {
+        Ok(tools) => {
+            let msg = match tools {
+                Some(n) => format!("downstream MCP '{server}': {action} ok ({n} tools)"),
+                None => format!("downstream MCP '{server}': {action} ok"),
+            };
+            state.record_event("downstream.admin", msg, None, None, false);
+            Json(json!({
+                "ok": true,
+                "server": server,
+                "action": action,
+                "tools": tools,
+                "downstream_status": state.downstream.server_statuses(),
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            let err_msg = format!("{e:#}");
+            state.record_event(
+                "downstream.admin",
+                format!("downstream MCP '{server}': {action} failed: {err_msg}"),
+                None,
+                None,
+                true,
+            );
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "server": server,
+                    "action": action,
+                    "error": err_msg,
+                    "downstream_status": state.downstream.server_statuses(),
+                })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -187,10 +370,8 @@ pub async fn api_revoke_all(
         return r;
     }
     let revoked = state.oauth.revoke_all_tokens().unwrap_or(0);
-    let new_pin = state
-        .oauth
-        .rotate_pin()
-        .unwrap_or_else(|_| state.oauth.setup_pin());
+    let _ = state.oauth.rotate_pin();
+    let snap = state.oauth.pin_snapshot();
     state.record_event(
         "oauth.admin",
         format!("revoked {revoked} token(s) and rotated setup PIN"),
@@ -198,7 +379,15 @@ pub async fn api_revoke_all(
         None,
         false,
     );
-    Json(json!({ "ok": true, "revoked_tokens": revoked, "setup_pin": new_pin })).into_response()
+    Json(json!({
+        "ok": true,
+        "revoked_tokens": revoked,
+        "setup_pin": snap.pin,
+        "pin_expires_at": snap.expires_at.to_rfc3339(),
+        "pin_remaining_ms": snap.remaining_ms,
+        "pin_interval_secs": snap.interval_secs,
+    }))
+    .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -906,6 +1095,9 @@ code, pre, .mono {
   .tunnel-note-row { flex-direction: column; }
   .btn-logs-trigger { width: 100%; min-height: 44px; }
   .modal.modal-logs { height: 92vh; }
+  .modal.modal-event { height: 92vh; }
+  .event-tab-btn { min-height: 44px; padding: 0 10px; }
+  .event-json-chip { min-height: 32px; padding: 0 8px; }
   .logs-header, .logs-toolbar, .logs-footer { padding: 12px; }
   .logs-search { max-width: none; width: 100%; min-height: 44px; }
   .chip-btn { min-height: 44px; padding: 0 12px; }
@@ -1199,7 +1391,7 @@ h1 {{
       <input type="hidden" name="code_challenge" value="{challenge}" />
       <input type="hidden" name="code_challenge_method" value="{challenge_method}" />
       <label class="field-label" for="pin">6-Digit Approval PIN</label>
-      <span class="field-hint">Copy this PIN from your terminal output or localhost control plane.</span>
+      <span class="field-hint">Copy this PIN from your terminal output or localhost control plane. PIN auto-rotates every 30s.</span>
       <div class="pin-field">
         <input class="pin-input" id="pin" name="pin" type="password" inputmode="numeric" maxlength="6" pattern="[0-9]{{6}}" autocomplete="one-time-code" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="••••••" required autofocus />
         <button class="pin-eye" type="button" id="btn-toggle-pin" aria-label="Show Approval PIN" aria-pressed="false" title="Show Approval PIN">
@@ -1899,14 +2091,56 @@ code, pre, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-
 }
 .pin-display {
   position: relative;
-  margin: 12px 0;
+  margin: 12px 0 0;
   padding: 16px 52px;
   min-height: 82px;
   border: 1px solid var(--line-strong);
+  border-bottom: 0;
   background: var(--bg-inset);
   display: flex;
   align-items: center;
   justify-content: center;
+}
+.pin-timer-track {
+  position: relative;
+  height: 3px;
+  margin: 0 0 12px;
+  background: var(--line);
+  border-left: 1px solid var(--line-strong);
+  border-right: 1px solid var(--line-strong);
+  border-bottom: 1px solid var(--line-strong);
+  overflow: hidden;
+}
+.pin-timer-fill {
+  height: 100%;
+  width: 100%;
+  background: var(--accent);
+  transform-origin: left center;
+  transform: scaleX(1);
+  transition: background-color 180ms ease;
+  will-change: transform;
+}
+.pin-timer-fill.is-expiring {
+  background: var(--warn);
+}
+.pin-label-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.pin-countdown {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  min-width: 28px;
+  text-align: right;
+}
+.pin-countdown.is-expiring { color: var(--warn); }
+.pin-value.is-rotating {
+  filter: blur(2px);
+  opacity: 0.6;
 }
 .pin-toggle {
   position: absolute;
@@ -1932,6 +2166,11 @@ code, pre, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-
   color: var(--accent);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  transition: filter 180ms var(--ease-out), opacity 180ms var(--ease-out);
+}
+@media (prefers-reduced-motion: reduce) {
+  .pin-value { transition: opacity 150ms ease; }
+  .pin-value.is-rotating { filter: none; opacity: 0.7; }
 }
 .pin-actions {
   display: grid;
@@ -2139,7 +2378,79 @@ table {
   text-align: left;
   font-size: 13px;
 }
-table.tbl-clients { min-width: 680px; }
+table.tbl-downstream { min-width: 780px; }
+table.tbl-clients { min-width: 780px; }
+tbody tr.is-disabled td:not(:last-child) { opacity: 0.55; }
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+.btn-compact {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 9px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.btn-compact svg {
+  flex-shrink: 0;
+}
+.btn-compact.btn-enable {
+  border-color: var(--ok-line);
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.btn-compact.btn-stop {
+  border-color: var(--warn-line);
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.btn-compact.btn-start {
+  border-color: var(--ok-line);
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.btn-compact.btn-muted {
+  color: var(--fg-muted);
+}
+@media (hover: hover) and (pointer: fine) {
+  .btn-compact.btn-enable:hover:not(:disabled),
+  .btn-compact.btn-start:hover:not(:disabled) {
+    border-color: var(--ok);
+  }
+  .btn-compact.btn-stop:hover:not(:disabled) {
+    border-color: var(--warn);
+  }
+  .btn-compact.btn-muted:hover:not(:disabled) {
+    color: var(--fg);
+    border-color: var(--line-strong);
+  }
+  .btn-compact.btn-danger:hover:not(:disabled) {
+    border-color: var(--err);
+  }
+}
+.token-count {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.token-count.has-tokens {
+  color: var(--ok);
+  font-weight: 700;
+}
+.token-count.is-zero {
+  color: var(--fg-muted);
+}
 thead th {
   position: sticky;
   top: 0;
@@ -2678,6 +2989,182 @@ tbody td {
   .scope-input, .scope-chip { min-height: 44px; }
 }
 
+/* Event Detail Modal (lazy JSON viewer) */
+.event-summary-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.event-summary-wrap .cell-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.event-json-chip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 22px;
+  padding: 0 6px;
+  background: var(--bg-inset);
+  border: 1px solid var(--line-strong);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms var(--ease-out);
+}
+.event-json-chip:active { transform: scale(0.96); }
+@media (hover: hover) and (pointer: fine) {
+  .event-json-chip:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+  }
+}
+.event-json-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.modal.modal-event {
+  max-width: 980px;
+  width: 100%;
+  height: min(82vh, 720px);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  background: var(--bg-panel);
+  border: 1px solid var(--line-strong);
+}
+.modal-event::before,
+.modal-event::after {
+  content: "";
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 2;
+}
+.modal-event::before { top: -1px; left: -1px; }
+.modal-event::after { bottom: -1px; right: -1px; }
+.event-meta-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+  padding: 9px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-panel);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.event-meta-item strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+.event-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-inset);
+  flex-wrap: wrap;
+}
+.event-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+}
+.event-tab-btn {
+  position: relative;
+  min-height: 38px;
+  padding: 0 12px;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 140ms ease, border-color 140ms ease, background-color 140ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .event-tab-btn:hover { color: var(--fg); }
+}
+.event-tab-btn[aria-selected="true"] {
+  color: var(--fg);
+  border-bottom-color: var(--accent);
+}
+.event-tab-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.event-tab-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+  padding: 6px 0;
+}
+.event-detail-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg-inset);
+  padding: 16px 18px;
+}
+.json-view {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+  user-select: text;
+}
+.j-key { color: #f3f2ed; font-weight: 600; }
+.j-str { color: #86efac; }
+.j-num { color: #fdba74; }
+.j-bool { color: #c4b5fd; }
+.j-null { color: #a3a29c; font-style: italic; }
+.j-punct { color: #7b7a74; }
+.event-state-box {
+  height: 100%;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  text-align: center;
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.event-state-box strong {
+  color: var(--fg);
+  font-family: var(--font-sans);
+  font-size: 14px;
+}
+
 .hidden { display: none !important; }
 .sr-only {
   position: absolute;
@@ -2706,6 +3193,9 @@ tbody td {
   .tunnel-note-row { flex-direction: column; }
   .btn-logs-trigger { width: 100%; min-height: 44px; }
   .modal.modal-logs { height: 92vh; }
+  .modal.modal-event { height: 92vh; }
+  .event-tab-btn { min-height: 44px; padding: 0 10px; }
+  .event-json-chip { min-height: 32px; padding: 0 8px; }
   .logs-header, .logs-toolbar, .logs-footer { padding: 12px; }
   .logs-search { max-width: none; width: 100%; min-height: 44px; }
   .chip-btn { min-height: 44px; padding: 0 12px; }
@@ -2716,7 +3206,7 @@ tbody td {
   .top-meta { display: none; }
   .wrap { padding: 16px 16px 40px; }
   .hero-main, .hero-pin { padding: 20px 16px; }
-  .btn, .tab-btn, .search-input { min-height: 44px; }
+  .btn, .btn-compact, .tab-btn, .search-input { min-height: 44px; }
   .console-tools { width: 100%; padding: 0 0 10px; }
   .search-input { width: 100%; }
   .copy-bar { flex-direction: column; }
@@ -2808,7 +3298,10 @@ tbody td {
       <div>
         <div class="pin-label">
           <span>OAuth 2.1 Approval PIN</span>
-          <span class="mono">6 DIGITS</span>
+          <span class="pin-label-right">
+            <span class="mono">AUTO &middot; 30S</span>
+            <span id="pin-countdown" class="pin-countdown" aria-live="off">--s</span>
+          </span>
         </div>
         <div class="pin-display">
           <code id="setup-pin" class="pin-value is-masked">••••••</code>
@@ -2818,6 +3311,9 @@ tbody td {
               <circle cx="12" cy="12" r="3"/>
             </svg>
           </button>
+        </div>
+        <div class="pin-timer-track" aria-hidden="true">
+          <div id="pin-timer-fill" class="pin-timer-fill"></div>
         </div>
         <div class="pin-actions">
           <button class="btn btn-accent" type="button" id="btn-copy-pin">Copy PIN</button>
@@ -3003,13 +3499,14 @@ tbody td {
         </div>
       </div>
       <div class="table-scroll">
-        <table>
+        <table class="tbl-downstream">
           <colgroup>
-            <col style="width:28%;" />
-            <col style="width:18%;" />
-            <col style="width:12%;" />
-            <col style="width:18%;" />
-            <col style="width:24%;" />
+            <col style="width:22%;" />
+            <col style="width:11%;" />
+            <col style="width:8%;" />
+            <col style="width:10%;" />
+            <col style="width:13%;" />
+            <col style="width:36%;" />
           </colgroup>
           <thead>
             <tr>
@@ -3018,6 +3515,7 @@ tbody td {
               <th>Tools</th>
               <th>Latency</th>
               <th>State</th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody id="downstream-body"></tbody>
@@ -3037,17 +3535,21 @@ tbody td {
       <div class="table-scroll">
         <table class="tbl-clients">
           <colgroup>
+            <col style="width:18%;" />
             <col style="width:20%;" />
-            <col style="width:22%;" />
-            <col style="width:16%;" />
-            <col style="width:42%;" />
+            <col style="width:13%;" />
+            <col style="width:8%;" />
+            <col style="width:27%;" />
+            <col style="width:14%;" />
           </colgroup>
           <thead>
             <tr>
               <th>Client</th>
               <th>Client ID</th>
               <th>Auth Method</th>
+              <th>Tokens</th>
               <th>Redirect URIs</th>
+              <th>Action</th>
             </tr>
           </thead>
           <tbody id="clients-body"></tbody>
@@ -3118,7 +3620,7 @@ tbody td {
 <div id="revoke-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="revoke-title">
   <div class="modal">
     <h2 id="revoke-title">Revoke all OAuth tokens?</h2>
-    <p>This immediately invalidates all active tokens and rotates your 6-digit Approval PIN. Connected clients must re-authorize.</p>
+    <p id="revoke-desc">This immediately invalidates all active tokens and rotates your 6-digit Approval PIN. Connected clients must re-authorize.</p>
     <div class="modal-actions">
       <button class="btn" type="button" id="btn-revoke-cancel">Cancel</button>
       <button class="btn btn-danger" type="button" id="btn-revoke-confirm">Revoke &amp; Rotate</button>
@@ -3179,6 +3681,46 @@ tbody td {
   </div>
 </div>
 
+<div id="event-detail-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="event-detail-title">
+  <div class="modal modal-event">
+    <div class="logs-header">
+      <div class="logs-title-group">
+        <span id="event-detail-kind" class="tag plain">event</span>
+        <h2 id="event-detail-title">Event Detail</h2>
+        <span id="event-detail-id" class="mono td-muted" style="font-size:11px;">#--</span>
+        <span id="event-detail-status" class="tag err hidden">error</span>
+      </div>
+      <div class="logs-header-actions">
+        <button class="btn" type="button" id="btn-event-reveal" aria-pressed="false" title="Show URLs and secrets in event JSON">Show Secrets</button>
+        <button class="btn" type="button" id="btn-event-close">Close</button>
+      </div>
+    </div>
+    <div id="event-detail-meta" class="event-meta-strip"></div>
+    <div class="event-tabs-bar">
+      <div class="event-tabs" role="tablist" aria-label="Event payload views">
+        <button class="event-tab-btn" role="tab" type="button" data-event-tab="response" aria-selected="true">Response</button>
+        <button class="event-tab-btn" role="tab" type="button" data-event-tab="request" aria-selected="false">Request</button>
+        <button class="event-tab-btn" role="tab" type="button" data-event-tab="raw" aria-selected="false">Raw JSON</button>
+      </div>
+      <div class="event-tab-meta">
+        <span id="event-tab-bytes">--</span>
+        <span id="event-tab-truncated" class="tag warn hidden">TRUNCATED</span>
+        <span id="event-tab-cached" class="tag ok hidden">CACHED</span>
+      </div>
+    </div>
+    <div id="event-detail-body" class="event-detail-body" role="tabpanel">
+      <div class="event-state-box">Select an event to load JSON details.</div>
+    </div>
+    <div class="logs-footer">
+      <span id="event-detail-foot-meta" class="logs-status-meta">Lazy-loaded on demand</span>
+      <div class="logs-footer-actions">
+        <button class="btn" type="button" id="btn-event-copy-tab">Copy Tab</button>
+        <button class="btn btn-primary" type="button" id="btn-event-copy-full">Copy Full JSON</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -3193,7 +3735,18 @@ let lastFocusBeforeModal = null;
 let currentMcpUrl = '';
 let currentPublicBaseUrl = '';
 let currentPin = '';
+let lastSeenPin = '';
+let pinExpiresLocalMs = 0;
+let pinIntervalMs = 30000;
+let pinAutoFetching = false;
+let lastPinAutoFetchMs = 0;
+let pinRafId = null;
+let pinBlurTimer = null;
 let currentStaticSecret = '';
+let revokeModalMode = 'all';
+let revokeTargetClientId = '';
+let revokeTargetClientName = '';
+const mcpBusyServers = new Map();
 let urlRevealed = false;
 let pinRevealed = false;
 let lastTunnelDetail = '';
@@ -3291,6 +3844,70 @@ function renderTunnelNote() {
 
 const EYE_SHOW_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
 const EYE_HIDE_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a21.8 21.8 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a21.8 21.8 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="2" y1="2" x2="22" y2="22"/></svg>';
+const ICON_PLAY = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"/></svg>';
+const ICON_STOP = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14"/></svg>';
+const ICON_RESTART = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
+const ICON_DISABLE = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>';
+const ICON_ENABLE = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M12 2v10"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>';
+const ICON_REVOKE = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M9 6V4h6v2"/></svg>';
+
+function triggerPinRotateEffect(el) {
+  if (!el) return;
+  el.classList.add('is-rotating');
+  clearTimeout(pinBlurTimer);
+  pinBlurTimer = setTimeout(() => el.classList.remove('is-rotating'), 180);
+}
+
+function updatePinCountdownFrame() {
+  const fill = document.getElementById('pin-timer-fill');
+  const label = document.getElementById('pin-countdown');
+  if (!pinExpiresLocalMs) {
+    if (fill) fill.style.transform = 'scaleX(0)';
+    if (label) label.textContent = '--s';
+    pinRafId = null;
+    return;
+  }
+  const rem = Math.max(0, pinExpiresLocalMs - Date.now());
+  const ratio = Math.max(0, Math.min(1, rem / pinIntervalMs));
+  const secs = Math.ceil(rem / 1000);
+  const expiring = secs <= 5;
+  if (fill) {
+    fill.style.transform = 'scaleX(' + ratio.toFixed(4) + ')';
+    fill.classList.toggle('is-expiring', expiring);
+  }
+  if (label) {
+    label.textContent = secs + 's';
+    label.classList.toggle('is-expiring', expiring);
+  }
+  if (rem <= 0 && !pinAutoFetching && (Date.now() - lastPinAutoFetchMs > 500)) {
+    pinAutoFetching = true;
+    lastPinAutoFetchMs = Date.now();
+    loadStatus().finally(() => { pinAutoFetching = false; });
+  }
+  if (!document.hidden) {
+    pinRafId = requestAnimationFrame(updatePinCountdownFrame);
+  } else {
+    pinRafId = null;
+  }
+}
+
+function startPinCountdown() {
+  if (pinRafId !== null || document.hidden || !pinExpiresLocalMs) return;
+  pinRafId = requestAnimationFrame(updatePinCountdownFrame);
+}
+
+function syncPinTimerFromPayload(d) {
+  if (typeof d.pin_interval_secs === 'number' && d.pin_interval_secs > 0) {
+    pinIntervalMs = d.pin_interval_secs * 1000;
+  }
+  if (typeof d.pin_remaining_ms === 'number' && d.pin_remaining_ms >= 0) {
+    pinExpiresLocalMs = Date.now() + d.pin_remaining_ms;
+  } else if (d.pin_expires_at) {
+    const parsed = Date.parse(d.pin_expires_at);
+    if (!Number.isNaN(parsed)) pinExpiresLocalMs = parsed;
+  }
+  startPinCountdown();
+}
 
 function renderSecrets() {
   const urlEl = document.getElementById('mcp-url');
@@ -3313,7 +3930,10 @@ function renderSecrets() {
 
   const pinEl = document.getElementById('setup-pin');
   const pinBtn = document.getElementById('btn-toggle-pin');
+  const pinChanged = Boolean(lastSeenPin && currentPin && lastSeenPin !== currentPin);
+  lastSeenPin = currentPin || lastSeenPin;
   if (pinRevealed) {
+    if (pinChanged) triggerPinRotateEffect(pinEl);
     pinEl.textContent = currentPin || '------';
     pinEl.classList.remove('is-masked');
     pinBtn.setAttribute('aria-pressed', 'true');
@@ -3394,12 +4014,23 @@ toastEl.addEventListener('mouseleave', () => {
 });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
+    if (pinRafId !== null) {
+      cancelAnimationFrame(pinRafId);
+      pinRafId = null;
+    }
     if (toastRemaining > 0) {
       clearTimeout(toastTimer);
       toastRemaining = Math.max(600, toastRemaining - (Date.now() - toastStartedAt));
     }
-  } else if (toastRemaining > 0 && !toastPaused) {
-    scheduleToastHide(toastRemaining);
+  } else {
+    startPinCountdown();
+    if (pinExpiresLocalMs && Date.now() >= pinExpiresLocalMs && !pinAutoFetching) {
+      pinAutoFetching = true;
+      loadStatus().finally(() => { pinAutoFetching = false; });
+    }
+    if (toastRemaining > 0 && !toastPaused) {
+      scheduleToastHide(toastRemaining);
+    }
   }
 });
 
@@ -3532,7 +4163,11 @@ function cellBtn(label, fullVal, displayVal, extraClass) {
 
 function renderTables(d, force) {
   const q = filterQuery();
-  const key = JSON.stringify([activeTab, q, (d.events || []).length, d.events && d.events[0] && d.events[0].timestamp, d.skills_total, (d.tasks || []).length, (d.downstream_status || []).length, (d.oauth_clients || []).length]);
+  const dsSig = (d.downstream_status || []).map(s => `${s.name}:${s.state}:${s.enabled !== false ? 1 : 0}:${s.connected ? 1 : 0}:${s.cached_tools}:${s.last_latency_ms || ''}:${s.last_error || ''}`).join('|');
+  const clSig = (d.oauth_clients || []).map(c => `${c.client_id}:${c.active_tokens || 0}`).join('|');
+  const busySig = Array.from(mcpBusyServers.entries()).map(([k, v]) => `${k}=${v}`).join(',');
+  const evHead = d.events && d.events[0] ? `${d.events[0].id || ''}:${d.events[0].timestamp || ''}` : '';
+  const key = JSON.stringify([activeTab, q, (d.events || []).length, evHead, d.skills_total, (d.tasks || []).length, dsSig, clSig, busySig]);
   if (!force && key === lastRenderKey) return;
   lastRenderKey = key;
 
@@ -3554,10 +4189,15 @@ function renderTables(d, force) {
     const lat = e.latency_ms != null ? fmtNum(e.latency_ms) + 'ms' : '--';
     const cls = e.is_error ? ' class="is-error"' : '';
     const tagCls = e.is_error ? 'err' : 'plain';
+    const summaryText = e.summary || '--';
+    const hasDetail = Boolean(e.has_detail && e.id != null);
+    const summaryCell = hasDetail
+      ? `<div class="event-summary-wrap"><button class="cell-btn" type="button" data-open-event-id="${esc(e.id)}" title="${esc(summaryText)}" dir="auto">${esc(summaryText)}</button><button class="event-json-chip" type="button" data-open-event-id="${esc(e.id)}" aria-label="View JSON details for ${esc(summaryText)}" title="Inspect request & response JSON">JSON</button></div>`
+      : cellBtn('Event Summary', summaryText);
     return `<tr${cls}>
       <td class="td-mono td-muted">${esc(time)}</td>
       <td><span class="tag ${tagCls}" title="${esc(e.kind || 'event')}">${esc(e.kind || 'event')}</span></td>
-      <td>${cellBtn('Event Summary', e.summary || '--')}</td>
+      <td>${summaryCell}</td>
       <td class="td-mono td-muted">${esc(lat)}</td>
     </tr>`;
   }).join('');
@@ -3616,15 +4256,36 @@ function renderTables(d, force) {
     String(s.launch_mode || '').toLowerCase().includes(q)
   );
   document.getElementById('downstream-body').innerHTML = ds.map(s => {
-    const cls = s.state === 'ready' ? 'ok' : (s.state === 'error' ? 'err' : (s.state === 'warming' ? 'warn' : 'plain'));
+    const enabled = s.enabled !== false;
+    const state = String(s.state || (enabled ? 'idle' : 'disabled')).toLowerCase();
+    const cls = state === 'ready' ? 'ok' : (state === 'error' ? 'err' : (state === 'warming' ? 'warn' : 'plain'));
     const lat = s.last_latency_ms != null ? fmtNum(s.last_latency_ms) + 'ms' : '--';
-    const detail = s.last_error ? `${s.name}\nState: ${s.state}\nError: ${s.last_error}` : s.name;
-    return `<tr>
+    const detail = s.last_error ? `${s.name}\nState: ${state}\nError: ${s.last_error}` : s.name;
+    const busyAction = mcpBusyServers.get(s.name) || '';
+    const busy = Boolean(busyAction);
+    const disAttr = busy ? ' disabled' : '';
+    const srvAttr = esc(s.name || '');
+    const btnLbl = (act, icon, label) => busyAction === act
+      ? `<span class="laca-spinner" aria-hidden="true"></span>${label}...`
+      : `${icon}${label}`;
+    let actionsHtml = '';
+    if (!enabled) {
+      actionsHtml = `<button class="btn btn-compact btn-enable${busyAction === 'enable' ? ' is-busy' : ''}" type="button" data-mcp-action="enable" data-mcp-server="${srvAttr}" aria-label="Enable ${srvAttr}" title="Enable ${srvAttr} (persists across restarts)"${disAttr}>${btnLbl('enable', ICON_ENABLE, 'Enable')}</button>`;
+    } else {
+      const isStoppedOrIdle = state === 'stopped' || state === 'idle';
+      const toggleBtn = isStoppedOrIdle
+        ? `<button class="btn btn-compact btn-start${busyAction === 'start' ? ' is-busy' : ''}" type="button" data-mcp-action="start" data-mcp-server="${srvAttr}" aria-label="Start ${srvAttr}" title="Start ${srvAttr}"${disAttr}>${btnLbl('start', ICON_PLAY, 'Start')}</button>`
+        : `<button class="btn btn-compact btn-stop${busyAction === 'stop' ? ' is-busy' : ''}" type="button" data-mcp-action="stop" data-mcp-server="${srvAttr}" aria-label="Stop ${srvAttr}" title="Stop ${srvAttr} (in-memory until Start or restart)"${disAttr}>${btnLbl('stop', ICON_STOP, 'Stop')}</button>`;
+      actionsHtml = `${toggleBtn}<button class="btn btn-compact${busyAction === 'restart' ? ' is-busy' : ''}" type="button" data-mcp-action="restart" data-mcp-server="${srvAttr}" aria-label="Restart ${srvAttr}" title="Reconnect and refresh tools for ${srvAttr}"${disAttr}>${btnLbl('restart', ICON_RESTART, 'Restart')}</button><button class="btn btn-compact btn-muted${busyAction === 'disable' ? ' is-busy' : ''}" type="button" data-mcp-action="disable" data-mcp-server="${srvAttr}" aria-label="Disable ${srvAttr}" title="Disable ${srvAttr} (persists across restarts)"${disAttr}>${btnLbl('disable', ICON_DISABLE, 'Disable')}</button>`;
+    }
+    const rowCls = enabled ? '' : ' class="is-disabled"';
+    return `<tr${rowCls}>
       <td class="td-mono">${cellBtn('Downstream MCP', detail, s.name || '--')}</td>
       <td class="td-mono td-muted">${esc(s.launch_mode || '--')}</td>
       <td class="td-mono">${esc(fmtNum(s.cached_tools))}</td>
       <td class="td-mono td-muted">${esc(lat)}</td>
-      <td><span class="tag ${cls}">${esc(s.state || 'unknown')}</span></td>
+      <td><span class="tag ${cls}">${esc(state)}</span></td>
+      <td><div class="row-actions">${actionsHtml}</div></td>
     </tr>`;
   }).join('');
   setEmptyState('downstream-empty', ds.length === 0, Boolean(q && allDs.length > 0), 'No downstream MCP servers configured', 'Configure external MCP servers in config.toml or your local MCP config files.');
@@ -3644,11 +4305,20 @@ function renderTables(d, force) {
     const urisFull = uriList.join('\n') || '--';
     const urisPreview = uriList.length ? (uriList.length > 1 ? `${uriList[0]} (+${uriList.length - 1})` : uriList[0]) : '--';
     const cid = c.client_id || '--';
+    const cname = c.client_name || 'Unnamed client';
+    const tokCount = Number(c.active_tokens || 0);
+    const tokCls = tokCount > 0 ? 'has-tokens' : 'is-zero';
+    const revokeDisabled = tokCount <= 0 ? ' disabled' : '';
+    const revokeTitle = tokCount > 0
+      ? `Revoke ${tokCount} active token(s) for ${cname}`
+      : 'No active tokens';
     return `<tr>
-      <td>${cellBtn('Client Name', c.client_name || 'Unnamed client')}</td>
+      <td>${cellBtn('Client Name', cname)}</td>
       <td class="td-mono td-muted">${cellBtn('Client ID', cid, midTrunc(cid, 22))}</td>
       <td class="td-mono td-muted" title="${esc(c.token_endpoint_auth_method || '--')}">${esc(c.token_endpoint_auth_method || '--')}</td>
+      <td><span class="token-count ${tokCls}">${esc(fmtNum(tokCount))}</span></td>
       <td class="td-mono td-muted">${cellBtn('Redirect URIs', urisFull, urisPreview)}</td>
+      <td><button class="btn btn-compact btn-danger" type="button" data-revoke-client-id="${esc(cid)}" data-revoke-client-name="${esc(cname)}" data-revoke-client-count="${esc(tokCount)}" aria-label="Revoke tokens for ${esc(cname)}" title="${esc(revokeTitle)}"${revokeDisabled}>${ICON_REVOKE}Revoke</button></td>
     </tr>`;
   }).join('');
   setEmptyState('clients-empty', clients.length === 0, Boolean(q && allClients.length > 0), 'No registered OAuth clients', 'Clients registered via RFC 7591 DCR appear here after connecting.');
@@ -3744,6 +4414,7 @@ async function loadStatus() {
     currentMcpUrl = isPublic ? t.mcp_url : (d.local_url || t.mcp_url || '');
     currentPublicBaseUrl = t.public_url ? String(t.public_url).replace(/\/+$/, '') : '';
     currentPin = d.setup_pin || '';
+    syncPinTimerFromPayload(d);
     currentStaticSecret = (d.static_client && d.static_client.client_secret) ? String(d.static_client.client_secret) : '';
     renderSecrets();
     document.getElementById('shell-name').textContent = d.shell || '--';
@@ -3829,7 +4500,23 @@ tabButtons.forEach((btn, idx) => {
 });
 
 const modal = document.getElementById('revoke-modal');
-function openModal() {
+function openRevokeModal(mode, clientId, clientName, tokenCount) {
+  revokeModalMode = mode || 'all';
+  revokeTargetClientId = clientId || '';
+  revokeTargetClientName = clientName || '';
+  const titleEl = document.getElementById('revoke-title');
+  const descEl = document.getElementById('revoke-desc');
+  const confirmEl = document.getElementById('btn-revoke-confirm');
+  if (revokeModalMode === 'client') {
+    const n = Number(tokenCount || 0);
+    titleEl.textContent = `Revoke tokens for "${revokeTargetClientName || revokeTargetClientId}"?`;
+    descEl.textContent = `This immediately invalidates ${fmtNum(n)} active ${n === 1 ? 'token' : 'tokens'} for this client. Your Approval PIN stays unchanged.`;
+    confirmEl.textContent = 'Revoke Tokens';
+  } else {
+    titleEl.textContent = 'Revoke all OAuth tokens?';
+    descEl.textContent = 'This immediately invalidates all active tokens and rotates your 6-digit Approval PIN. Connected clients must re-authorize.';
+    confirmEl.textContent = 'Revoke & Rotate';
+  }
   lastFocusBeforeModal = document.activeElement;
   document.body.style.overflow = 'hidden';
   modal.classList.add('open');
@@ -3842,9 +4529,57 @@ function closeModal() {
     lastFocusBeforeModal.focus();
   }
 }
-document.getElementById('btn-revoke-open').addEventListener('click', openModal);
+document.getElementById('btn-revoke-open').addEventListener('click', () => openRevokeModal('all'));
 document.getElementById('btn-revoke-cancel').addEventListener('click', closeModal);
 modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
+
+async function runDownstreamAction(server, action) {
+  if (!server || !action || mcpBusyServers.has(server)) return;
+  mcpBusyServers.set(server, action);
+  if (lastData) renderTables(lastData, true);
+  try {
+    const r = await fetch('/api/local/downstream/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ server, action }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok || body.ok === false) {
+      throw new Error(body.error || ('HTTP ' + r.status));
+    }
+    const labels = {
+      start: `Started "${server}"`,
+      stop: `Stopped "${server}"`,
+      restart: `Restarted "${server}"`,
+      enable: `Enabled "${server}"`,
+      disable: `Disabled "${server}"`,
+    };
+    const suffix = typeof body.tools === 'number' ? ` (${fmtNum(body.tools)} tools)` : '';
+    showToast((labels[action] || `${action} "${server}"`) + suffix + '.');
+  } catch (err) {
+    showToast(`MCP ${action} failed for "${server}": ${err.message}`, true);
+  } finally {
+    mcpBusyServers.delete(server);
+    await loadStatus();
+  }
+}
+
+document.addEventListener('click', (e) => {
+  const revBtn = e.target.closest('[data-revoke-client-id]');
+  if (revBtn && !revBtn.disabled) {
+    openRevokeModal(
+      'client',
+      revBtn.dataset.revokeClientId,
+      revBtn.dataset.revokeClientName,
+      revBtn.dataset.revokeClientCount
+    );
+    return;
+  }
+  const mcpBtn = e.target.closest('[data-mcp-action]');
+  if (mcpBtn && !mcpBtn.disabled) {
+    runDownstreamAction(mcpBtn.dataset.mcpServer, mcpBtn.dataset.mcpAction);
+  }
+});
 const inspectModal = document.getElementById('inspect-modal');
 let inspectValue = '';
 function openInspect(label, value) {
@@ -3974,6 +4709,10 @@ document.addEventListener('click', async (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
+  if (eventDetailModal.classList.contains('open')) {
+    if (e.key === 'Escape') { closeEventDetail(); return; }
+    return;
+  }
   if (logsModal.classList.contains('open')) {
     if (e.key === 'Escape') { closeLogsModal(); return; }
     return;
@@ -3999,7 +4738,29 @@ document.addEventListener('keydown', (e) => {
 });
 document.getElementById('btn-revoke-confirm').addEventListener('click', async (e) => {
   const btn = e.currentTarget;
+  const mode = revokeModalMode;
+  const clientId = revokeTargetClientId;
+  const clientName = revokeTargetClientName;
   closeModal();
+  if (mode === 'client' && clientId) {
+    try {
+      const r = await fetch('/api/local/oauth/revoke-client', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_id: clientId }),
+      });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok || body.ok === false) {
+        throw new Error(body.error || ('HTTP ' + r.status));
+      }
+      const n = Number(body.revoked_tokens || 0);
+      showToast(`Revoked ${fmtNum(n)} ${n === 1 ? 'token' : 'tokens'} for "${clientName || clientId}".`);
+      await loadStatus();
+    } catch (err) {
+      showToast('Revoke failed: ' + err.message, true);
+    }
+    return;
+  }
   await postAction('/api/local/revoke-all', 'All tokens revoked and PIN rotated.', btn);
 });
 
@@ -4188,6 +4949,257 @@ document.getElementById('btn-logs-copy').addEventListener('click', (e) => {
     return;
   }
   copyRaw(text, 'Logs', e.currentTarget);
+});
+
+// Lazy Event Detail Modal (JSON viewer with syntax tinting + client-side cache)
+const eventDetailModal = document.getElementById('event-detail-modal');
+const eventDetailBody = document.getElementById('event-detail-body');
+const eventDetailMeta = document.getElementById('event-detail-meta');
+const eventRevealBtn = document.getElementById('btn-event-reveal');
+const eventTabBtns = Array.from(document.querySelectorAll('[data-event-tab]'));
+const eventDetailCache = new Map();
+let activeEventTab = 'response';
+let activeEventRecord = null;
+let activeEventFromCache = false;
+let activeEventError = '';
+let activeEventLoading = false;
+let activeEventId = null;
+let eventSecretsRevealed = false;
+let eventLastFocus = null;
+
+function fmtBytes(n) {
+  const b = Number(n || 0);
+  if (b < 1024) return fmtNum(b) + ' B';
+  if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+  return (b / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+function highlightJsonHtml(jsonStr) {
+  const re = /("(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\"])*"(?:\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|[{}\[\],:])/g;
+  let out = '';
+  let last = 0;
+  let m;
+  while ((m = re.exec(jsonStr)) !== null) {
+    if (m.index > last) out += esc(jsonStr.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith('"')) {
+      if (tok.endsWith(':')) {
+        const keyPart = tok.slice(0, -1);
+        out += '<span class="j-key">' + esc(keyPart) + '</span><span class="j-punct">:</span>';
+      } else {
+        out += '<span class="j-str">' + esc(tok) + '</span>';
+      }
+    } else if (tok === 'true' || tok === 'false') {
+      out += '<span class="j-bool">' + tok + '</span>';
+    } else if (tok === 'null') {
+      out += '<span class="j-null">null</span>';
+    } else if (/^[{}\[\],:]$/.test(tok)) {
+      out += '<span class="j-punct">' + tok + '</span>';
+    } else {
+      out += '<span class="j-num">' + esc(tok) + '</span>';
+    }
+    last = re.lastIndex;
+  }
+  if (last < jsonStr.length) out += esc(jsonStr.slice(last));
+  return out;
+}
+
+function activeEventTabText() {
+  if (!activeEventRecord) return '';
+  const detail = activeEventRecord.detail || null;
+  let val = null;
+  if (activeEventTab === 'raw') {
+    val = activeEventRecord;
+  } else if (activeEventTab === 'request') {
+    val = detail && detail.request ? detail.request.data : null;
+  } else {
+    val = detail && detail.response ? detail.response.data : null;
+  }
+  if (val == null) return '';
+  return redactLogText(JSON.stringify(val, null, 2), eventSecretsRevealed);
+}
+
+function renderEventDetail() {
+  eventTabBtns.forEach((b) => {
+    const sel = b.dataset.eventTab === activeEventTab;
+    b.setAttribute('aria-selected', sel ? 'true' : 'false');
+    b.setAttribute('tabindex', sel ? '0' : '-1');
+  });
+
+  const cachedEl = document.getElementById('event-tab-cached');
+  const truncEl = document.getElementById('event-tab-truncated');
+  const bytesEl = document.getElementById('event-tab-bytes');
+  const footEl = document.getElementById('event-detail-foot-meta');
+
+  cachedEl.classList.toggle('hidden', !activeEventFromCache || activeEventLoading || Boolean(activeEventError));
+
+  if (activeEventLoading) {
+    truncEl.classList.add('hidden');
+    bytesEl.textContent = 'Loading...';
+    footEl.textContent = 'Fetching /api/local/events/' + (activeEventId || '');
+    eventDetailBody.innerHTML = '<div class="event-state-box"><span class="laca-spinner" aria-hidden="true"></span><span>Fetching event JSON payload...</span></div>';
+    return;
+  }
+  if (activeEventError) {
+    truncEl.classList.add('hidden');
+    bytesEl.textContent = 'Error';
+    footEl.textContent = 'Failed to load event #' + (activeEventId || '');
+    eventDetailBody.innerHTML = `<div class="event-state-box"><strong>Unable to load event details</strong><span>${esc(activeEventError)}</span><button class="btn" type="button" id="btn-event-retry">Retry</button></div>`;
+    const retryBtn = document.getElementById('btn-event-retry');
+    if (retryBtn && activeEventId != null) {
+      retryBtn.addEventListener('click', () => loadEventDetail(activeEventId, true));
+    }
+    return;
+  }
+  if (!activeEventRecord) {
+    truncEl.classList.add('hidden');
+    bytesEl.textContent = '--';
+    return;
+  }
+
+  const ev = activeEventRecord.event || {};
+  const detail = activeEventRecord.detail || {};
+  const kindEl = document.getElementById('event-detail-kind');
+  kindEl.textContent = ev.kind || 'event';
+  kindEl.className = 'tag ' + (ev.is_error ? 'err' : 'plain');
+  document.getElementById('event-detail-title').textContent = detail.tool_name || detail.method || ev.summary || 'Event Detail';
+  document.getElementById('event-detail-id').textContent = '#' + (ev.id != null ? ev.id : '--');
+  document.getElementById('event-detail-status').classList.toggle('hidden', !ev.is_error);
+
+  const metaParts = [];
+  metaParts.push(`<span class="event-meta-item">Time <strong>${esc(fmtTime(ev.timestamp))}</strong></span>`);
+  if (ev.latency_ms != null) metaParts.push(`<span class="event-meta-item">Latency <strong>${esc(fmtNum(ev.latency_ms) + 'ms')}</strong></span>`);
+  if (detail.method) metaParts.push(`<span class="event-meta-item">Method <strong>${esc(detail.method)}</strong></span>`);
+  if (detail.session_id) metaParts.push(`<span class="event-meta-item">Session <strong>${esc(detail.session_id)}</strong></span>`);
+  if (ev.client_ua) metaParts.push(`<span class="event-meta-item">UA <strong>${esc(midTrunc(ev.client_ua, 36))}</strong></span>`);
+  eventDetailMeta.innerHTML = metaParts.join('');
+
+  const payloadMeta = activeEventTab === 'request' ? detail.request : (activeEventTab === 'response' ? detail.response : null);
+  const isTrunc = activeEventTab === 'raw'
+    ? Boolean((detail.request && detail.request.truncated) || (detail.response && detail.response.truncated))
+    : Boolean(payloadMeta && payloadMeta.truncated);
+  truncEl.classList.toggle('hidden', !isTrunc);
+
+  const txt = activeEventTabText();
+  if (!txt) {
+    bytesEl.textContent = '0 B';
+    footEl.textContent = 'No ' + activeEventTab + ' payload recorded for this event.';
+    eventDetailBody.innerHTML = `<div class="event-state-box"><strong>No ${esc(activeEventTab)} payload</strong><span>This event does not include ${esc(activeEventTab)} JSON data.</span></div>`;
+    return;
+  }
+  const origBytes = payloadMeta && typeof payloadMeta.original_bytes === 'number' ? payloadMeta.original_bytes : txt.length;
+  bytesEl.textContent = fmtBytes(origBytes);
+  footEl.textContent = isTrunc
+    ? `Truncated preview (original ${fmtBytes(origBytes)}, capped at 64.0 KB per payload)`
+    : `${fmtBytes(origBytes)} · ${eventSecretsRevealed ? 'Secrets visible' : 'Secrets masked'}`;
+  eventDetailBody.innerHTML = '<pre class="json-view">' + highlightJsonHtml(txt) + '</pre>';
+}
+
+async function loadEventDetail(id, forceRefetch) {
+  activeEventId = id;
+  activeEventError = '';
+  if (!forceRefetch && eventDetailCache.has(id)) {
+    activeEventRecord = eventDetailCache.get(id);
+    activeEventFromCache = true;
+    activeEventLoading = false;
+    renderEventDetail();
+    return;
+  }
+  activeEventFromCache = false;
+  activeEventLoading = true;
+  renderEventDetail();
+  try {
+    const r = await fetch('/api/local/events/' + encodeURIComponent(String(id)));
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok || body.ok === false) {
+      throw new Error(body.error || ('HTTP ' + r.status));
+    }
+    const rec = { event: body.event, detail: body.detail };
+    eventDetailCache.set(id, rec);
+    if (eventDetailCache.size > 200) {
+      const oldestKey = eventDetailCache.keys().next().value;
+      eventDetailCache.delete(oldestKey);
+    }
+    if (activeEventId === id) {
+      activeEventRecord = rec;
+      activeEventLoading = false;
+      renderEventDetail();
+    }
+  } catch (err) {
+    if (activeEventId === id) {
+      activeEventLoading = false;
+      activeEventError = err.message || 'Unknown error';
+      renderEventDetail();
+    }
+  }
+}
+
+function openEventDetail(id) {
+  const numId = Number(id);
+  if (!Number.isFinite(numId) || numId <= 0) return;
+  eventLastFocus = document.activeElement;
+  activeEventTab = 'response';
+  document.body.style.overflow = 'hidden';
+  eventDetailModal.classList.add('open');
+  document.getElementById('btn-event-close').focus();
+  loadEventDetail(numId, false);
+}
+
+function closeEventDetail() {
+  eventDetailModal.classList.remove('open');
+  document.body.style.overflow = '';
+  if (eventLastFocus && typeof eventLastFocus.focus === 'function') {
+    eventLastFocus.focus();
+  }
+}
+
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-open-event-id]');
+  if (!btn) return;
+  openEventDetail(btn.dataset.openEventId);
+});
+document.getElementById('btn-event-close').addEventListener('click', closeEventDetail);
+eventDetailModal.addEventListener('click', (e) => { if (e.target === eventDetailModal) closeEventDetail(); });
+eventRevealBtn.addEventListener('click', () => {
+  eventSecretsRevealed = !eventSecretsRevealed;
+  eventRevealBtn.setAttribute('aria-pressed', eventSecretsRevealed ? 'true' : 'false');
+  eventRevealBtn.textContent = eventSecretsRevealed ? 'Hide Secrets' : 'Show Secrets';
+  renderEventDetail();
+});
+eventTabBtns.forEach((btn, idx) => {
+  btn.addEventListener('click', () => {
+    activeEventTab = btn.dataset.eventTab;
+    renderEventDetail();
+  });
+  btn.addEventListener('keydown', (e) => {
+    let next = -1;
+    if (e.key === 'ArrowRight') next = (idx + 1) % eventTabBtns.length;
+    else if (e.key === 'ArrowLeft') next = (idx - 1 + eventTabBtns.length) % eventTabBtns.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = eventTabBtns.length - 1;
+    if (next >= 0) {
+      e.preventDefault();
+      activeEventTab = eventTabBtns[next].dataset.eventTab;
+      renderEventDetail();
+      eventTabBtns[next].focus();
+    }
+  });
+});
+document.getElementById('btn-event-copy-tab').addEventListener('click', (e) => {
+  const txt = activeEventTabText();
+  if (!txt) {
+    showToast('No JSON content to copy.', true);
+    return;
+  }
+  copyRaw(txt, activeEventTab.toUpperCase() + ' JSON', e.currentTarget);
+});
+document.getElementById('btn-event-copy-full').addEventListener('click', (e) => {
+  if (!activeEventRecord) {
+    showToast('No event loaded yet.', true);
+    return;
+  }
+  const txt = redactLogText(JSON.stringify(activeEventRecord, null, 2), eventSecretsRevealed);
+  copyRaw(txt, 'Full event JSON', e.currentTarget);
 });
 
 // Live 1s elapsed timer tick for tunnel processing & active action buttons

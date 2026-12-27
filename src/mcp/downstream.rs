@@ -8,7 +8,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -22,6 +22,8 @@ const TOOLS_CACHE_SCHEMA_VERSION: u32 = 1;
 const STDERR_RING_MAX_LINES: usize = 40;
 const STDERR_LINE_MAX_CHARS: usize = 400;
 const PROBE_SEARCH_BUDGET_MS: u64 = 25_000;
+/// Minimum initialize timeout for cold uncached `npx` / `cmd-wrapper` downloads (first-time npm install).
+const COLD_NPX_MIN_INIT_TIMEOUT_MS: u64 = 180_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownstreamToolInfo {
@@ -39,8 +41,9 @@ pub struct DownstreamServerStatus {
     pub transport: String,
     pub launch_mode: String,
     pub resolved_detail: Option<String>,
-    /// "idle" | "warming" | "ready" | "error"
+    /// "idle" | "warming" | "ready" | "error" | "stopped" | "disabled"
     pub state: String,
+    pub enabled: bool,
     pub cached_tools: usize,
     pub connected: bool,
     pub last_latency_ms: Option<u64>,
@@ -69,6 +72,8 @@ struct CachedServerTools {
     spec_fingerprint: String,
     updated_at: DateTime<Utc>,
     tools: Vec<DownstreamToolInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -162,6 +167,11 @@ impl StdioTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
         let mut child = cmd.spawn().with_context(|| {
             format!(
@@ -858,15 +868,32 @@ impl ServerHandle {
 /// - Accelerates `npx [-y] <pkg>[@latest]` via local npm/npx cache fast-path (~10-44x faster).
 /// - Multiplexes stdio RPCs with `notifications/progress` timeout-resetting, stderr capture, and
 ///   automatic dead-handle eviction + reconnect.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct DownstreamPersistedState {
+    #[serde(default)]
+    disabled_servers: HashSet<String>,
+}
+
+fn load_persisted_state(path: &Path) -> DownstreamPersistedState {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return DownstreamPersistedState::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
 pub struct DownstreamMcpHub {
     cfg: DownstreamMcpConfig,
     cache_path: PathBuf,
+    state_path: PathBuf,
     specs: HashMap<String, DownstreamServerSpec>,
     fingerprints: HashMap<String, String>,
     connect_locks: HashMap<String, Arc<Mutex<()>>>,
     connections: RwLock<HashMap<String, Arc<ServerHandle>>>,
     cached_tools: RwLock<HashMap<String, Vec<DownstreamToolInfo>>>,
+    cached_instructions: RwLock<HashMap<String, String>>,
     statuses: RwLock<HashMap<String, DownstreamServerStatus>>,
+    disabled_servers: RwLock<HashSet<String>>,
+    stopped_servers: RwLock<HashSet<String>>,
     http_client: reqwest::Client,
 }
 
@@ -891,11 +918,19 @@ impl DownstreamMcpHub {
         }
 
         let cache_path = data_dir.join("downstream_tools_cache.json");
+        let state_path = data_dir.join("downstream_state.json");
         let disk_cache = load_disk_cache(&cache_path);
+        let persisted_state = load_persisted_state(&state_path);
+        let disabled_servers: HashSet<String> = persisted_state
+            .disabled_servers
+            .into_iter()
+            .filter(|n| specs.contains_key(n))
+            .collect();
 
         let mut fingerprints = HashMap::new();
         let mut connect_locks = HashMap::new();
         let mut cached_tools = HashMap::new();
+        let mut cached_instructions = HashMap::new();
         let mut statuses = HashMap::new();
 
         for (name, spec) in &specs {
@@ -909,6 +944,11 @@ impl DownstreamMcpHub {
             {
                 cached_count = entry.tools.len();
                 cached_tools.insert(name.clone(), entry.tools.clone());
+                if let Some(ref instr) = entry.instructions
+                    && !instr.trim().is_empty()
+                {
+                    cached_instructions.insert(name.clone(), instr.clone());
+                }
             }
 
             let (transport, launch_mode, resolved_detail) = if let Some(ref url) = spec.url {
@@ -920,6 +960,7 @@ impl DownstreamMcpHub {
                 }
             };
 
+            let enabled = !disabled_servers.contains(name);
             statuses.insert(
                 name.clone(),
                 DownstreamServerStatus {
@@ -927,7 +968,8 @@ impl DownstreamMcpHub {
                     transport,
                     launch_mode,
                     resolved_detail,
-                    state: "idle".to_string(),
+                    state: if enabled { "idle" } else { "disabled" }.to_string(),
+                    enabled,
                     cached_tools: cached_count,
                     connected: false,
                     last_latency_ms: None,
@@ -947,14 +989,35 @@ impl DownstreamMcpHub {
         Self {
             cfg: cfg.clone(),
             cache_path,
+            state_path,
             specs,
             fingerprints,
             connect_locks,
             connections: RwLock::new(HashMap::new()),
             cached_tools: RwLock::new(cached_tools),
+            cached_instructions: RwLock::new(cached_instructions),
             statuses: RwLock::new(statuses),
+            disabled_servers: RwLock::new(disabled_servers),
+            stopped_servers: RwLock::new(HashSet::new()),
             http_client,
         }
+    }
+
+    fn blocked_reason(&self, server_name: &str) -> Option<&'static str> {
+        if self.disabled_servers.read().contains(server_name) {
+            return Some("disabled");
+        }
+        if self.stopped_servers.read().contains(server_name) {
+            return Some("stopped");
+        }
+        None
+    }
+
+    fn ensure_known_server(&self, server_name: &str) -> Result<()> {
+        if !self.specs.contains_key(server_name) {
+            bail!("unknown downstream MCP server '{server_name}'");
+        }
+        Ok(())
     }
 
     pub fn config(&self) -> &DownstreamMcpConfig {
@@ -967,15 +1030,28 @@ impl DownstreamMcpHub {
         names
     }
 
+    pub fn server_instructions(&self, server_name: &str) -> Option<String> {
+        self.cached_instructions.read().get(server_name).cloned()
+    }
+
     pub fn server_statuses(&self) -> Vec<DownstreamServerStatus> {
         let conns = self.connections.read();
+        let disabled = self.disabled_servers.read();
+        let stopped = self.stopped_servers.read();
         let mut list: Vec<DownstreamServerStatus> = self
             .statuses
             .read()
             .values()
             .cloned()
             .map(|mut st| {
-                if let Some(h) = conns.get(&st.name) {
+                st.enabled = !disabled.contains(&st.name);
+                if !st.enabled {
+                    st.state = "disabled".to_string();
+                    st.connected = false;
+                } else if stopped.contains(&st.name) {
+                    st.state = "stopped".to_string();
+                    st.connected = false;
+                } else if let Some(h) = conns.get(&st.name) {
                     st.connected = h.is_alive();
                     let live_err = h.stderr_snapshot();
                     if !live_err.is_empty() {
@@ -1020,7 +1096,9 @@ impl DownstreamMcpHub {
         let targets: Vec<String> = self
             .specs
             .iter()
-            .filter(|(_, spec)| spec.prewarm.unwrap_or(true))
+            .filter(|(name, spec)| {
+                spec.prewarm.unwrap_or(true) && self.blocked_reason(name).is_none()
+            })
             .map(|(name, _)| name.clone())
             .collect();
         if targets.is_empty() {
@@ -1052,15 +1130,106 @@ impl DownstreamMcpHub {
         }
     }
 
-    /// Force-disconnect and reconnect one server (or `"all"`), refreshing live connections and disk cache.
+    /// Start an enabled downstream MCP server (clearing any in-memory stopped state) and discover tools.
+    pub async fn start_server(&self, server_name: &str) -> Result<usize> {
+        self.ensure_known_server(server_name)?;
+        if self.disabled_servers.read().contains(server_name) {
+            bail!("downstream MCP '{server_name}' is disabled; enable it before starting");
+        }
+        self.stopped_servers.write().remove(server_name);
+        let tools = self.discover_server_tools_inner(server_name, true).await?;
+        Ok(tools.len())
+    }
+
+    /// Stop a downstream MCP server in memory, shutting down any live connection and blocking
+    /// automatic respawn from `ToolSearch` / `call_tool` until started again or `laca` restarts.
+    pub async fn stop_server(&self, server_name: &str) -> Result<()> {
+        self.ensure_known_server(server_name)?;
+        self.stopped_servers.write().insert(server_name.to_string());
+        self.evict_connection(server_name).await;
+        let is_disabled = self.disabled_servers.read().contains(server_name);
+        if let Some(st) = self.statuses.write().get_mut(server_name) {
+            st.state = if is_disabled { "disabled" } else { "stopped" }.to_string();
+            st.connected = false;
+            st.last_error = None;
+            st.updated_at = Utc::now();
+        }
+        Ok(())
+    }
+
+    /// Disconnect, clear cached tool definitions, and live-reconnect an enabled downstream MCP server.
+    pub async fn restart_server(&self, server_name: &str) -> Result<usize> {
+        self.ensure_known_server(server_name)?;
+        if self.disabled_servers.read().contains(server_name) {
+            bail!("downstream MCP '{server_name}' is disabled; enable it before restarting");
+        }
+        self.stopped_servers.write().remove(server_name);
+        self.evict_connection(server_name).await;
+        self.cached_tools.write().remove(server_name);
+        let tools = self.discover_server_tools_inner(server_name, true).await?;
+        Ok(tools.len())
+    }
+
+    /// Persist a server's enabled/disabled state across `laca` restarts in `<data_dir>/downstream_state.json`.
+    /// Disabling immediately shuts down the server; enabling clears disabled/stopped flags and starts it.
+    pub async fn set_server_enabled(
+        &self,
+        server_name: &str,
+        enabled: bool,
+    ) -> Result<Option<usize>> {
+        self.ensure_known_server(server_name)?;
+        if enabled {
+            self.disabled_servers.write().remove(server_name);
+            self.stopped_servers.write().remove(server_name);
+            self.persist_runtime_state()?;
+            if let Some(st) = self.statuses.write().get_mut(server_name) {
+                st.enabled = true;
+                st.state = "idle".to_string();
+                st.last_error = None;
+                st.updated_at = Utc::now();
+            }
+            let tools = self.discover_server_tools_inner(server_name, true).await?;
+            Ok(Some(tools.len()))
+        } else {
+            self.disabled_servers
+                .write()
+                .insert(server_name.to_string());
+            self.stopped_servers.write().remove(server_name);
+            self.persist_runtime_state()?;
+            self.evict_connection(server_name).await;
+            if let Some(st) = self.statuses.write().get_mut(server_name) {
+                st.enabled = false;
+                st.state = "disabled".to_string();
+                st.connected = false;
+                st.last_error = None;
+                st.updated_at = Utc::now();
+            }
+            Ok(None)
+        }
+    }
+
+    /// Force-disconnect and reconnect enabled, non-stopped servers (or a specific named server),
+    /// refreshing live connections and disk cache.
     pub async fn refresh_servers(&self, target: &str) -> Vec<(String, Result<usize>)> {
-        let names: Vec<String> = if target.eq_ignore_ascii_case("all") || target.trim().is_empty() {
+        let is_all = target.eq_ignore_ascii_case("all") || target.trim().is_empty();
+        let names: Vec<String> = if is_all {
             self.configured_server_names()
+                .into_iter()
+                .filter(|name| self.blocked_reason(name).is_none())
+                .collect()
         } else {
             vec![target.trim().to_string()]
         };
 
         let futs = names.into_iter().map(|name| async move {
+            if let Some(reason) = self.blocked_reason(&name) {
+                return (
+                    name.clone(),
+                    Err(anyhow!(
+                        "downstream MCP '{name}' is {reason}; enable/start it in the dashboard first"
+                    )),
+                );
+            }
             self.evict_connection(&name).await;
             self.cached_tools.write().remove(&name);
             let res = self
@@ -1083,6 +1252,7 @@ impl DownstreamMcpHub {
         force_live: bool,
     ) -> Result<Vec<DownstreamToolInfo>> {
         if !force_live
+            && self.blocked_reason(server_name).is_none()
             && let Some(list) = self.cached_tools.read().get(server_name).cloned()
         {
             return Ok(list);
@@ -1158,7 +1328,7 @@ impl DownstreamMcpHub {
                 let cached = self.cached_tools.read();
                 self.specs
                     .keys()
-                    .filter(|name| !cached.contains_key(*name))
+                    .filter(|name| !cached.contains_key(*name) && self.blocked_reason(name).is_none())
                     .filter(|name| {
                         let nl = name.to_lowercase();
                         q_low.is_empty()
@@ -1190,13 +1360,16 @@ impl DownstreamMcpHub {
             }
         }
 
-        let all_tools: Vec<DownstreamToolInfo> = self
-            .cached_tools
-            .read()
-            .values()
-            .flatten()
-            .cloned()
-            .collect();
+        let all_tools: Vec<DownstreamToolInfo> = {
+            let disabled = self.disabled_servers.read();
+            let stopped = self.stopped_servers.read();
+            self.cached_tools
+                .read()
+                .iter()
+                .filter(|(srv, _)| !disabled.contains(*srv) && !stopped.contains(*srv))
+                .flat_map(|(_, tools)| tools.iter().cloned())
+                .collect()
+        };
 
         if all_tools.is_empty() {
             return (Vec::new(), errors);
@@ -1218,6 +1391,18 @@ impl DownstreamMcpHub {
 
         if query.trim().is_empty() || q_low == "list" {
             return (all_tools.into_iter().take(max_results).collect(), errors);
+        }
+
+        // Exact server-name query (e.g. `query="computer-use"`): return that server's tools directly
+        // without letting BM25 drop tools whose descriptions don't repeat the server name.
+        let exact_server_matches: Vec<DownstreamToolInfo> = all_tools
+            .iter()
+            .filter(|t| t.server_name.eq_ignore_ascii_case(&q_low))
+            .take(max_results)
+            .cloned()
+            .collect();
+        if !exact_server_matches.is_empty() {
+            return (exact_server_matches, errors);
         }
 
         let docs: Vec<String> = all_tools
@@ -1338,6 +1523,11 @@ impl DownstreamMcpHub {
     /// Single-flight connect: concurrent callers for the same server share one connect lock so we
     /// never spawn duplicate child processes. Dead handles are automatically evicted & respawned.
     async fn get_or_connect(&self, server_name: &str) -> Result<Arc<ServerHandle>> {
+        if let Some(reason) = self.blocked_reason(server_name) {
+            bail!(
+                "downstream MCP '{server_name}' is {reason}; enable/start it in the dashboard first"
+            );
+        }
         // Fast path: live existing connection (bind before `if` so RwLockReadGuard drops before `.await`)
         let existing_fast = self.connections.read().get(server_name).cloned();
         if let Some(existing) = existing_fast {
@@ -1369,11 +1559,7 @@ impl DownstreamMcpHub {
             .cloned()
             .with_context(|| format!("unknown downstream MCP server '{server_name}'"))?;
 
-        let init_timeout_ms = spec
-            .init_timeout_ms
-            .unwrap_or(self.cfg.init_timeout_ms)
-            .clamp(2_000, 300_000);
-        let init_timeout = Duration::from_millis(init_timeout_ms);
+        let base_init_timeout_ms = spec.init_timeout_ms.unwrap_or(self.cfg.init_timeout_ms);
         let started = Instant::now();
 
         if let Some(st) = self.statuses.write().get_mut(server_name) {
@@ -1411,6 +1597,16 @@ impl DownstreamMcpHub {
             bail!("downstream MCP '{server_name}' has neither 'command' nor 'url'");
         };
 
+        let is_cold_npx = spec
+            .command
+            .as_deref()
+            .is_some_and(is_npx_command)
+            && matches!(launch_mode.as_str(), "npx" | "cmd-wrapper");
+        let init_timeout = Duration::from_millis(effective_init_timeout_ms(
+            base_init_timeout_ms,
+            is_cold_npx,
+        ));
+
         // MCP initialize + notifications/initialized handshake under init_timeout
         let init_res = handle
             .send_rpc(
@@ -1427,21 +1623,35 @@ impl DownstreamMcpHub {
             )
             .await;
 
-        if let Err(err) = init_res {
-            let stderr_tail = handle.stderr_snapshot();
-            handle.shutdown().await;
-            let err_msg = err.to_string();
-            if let Some(st) = self.statuses.write().get_mut(server_name) {
-                st.state = "error".to_string();
-                st.launch_mode = launch_mode;
-                st.resolved_detail = resolved_detail;
-                st.connected = false;
-                st.last_latency_ms = Some(started.elapsed().as_millis() as u64);
-                st.last_error = Some(err_msg.clone());
-                st.stderr_tail = stderr_tail;
-                st.updated_at = Utc::now();
+        match init_res {
+            Ok(init_val) => {
+                if let Some(instr) = init_val
+                    .get("instructions")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.cached_instructions
+                        .write()
+                        .insert(server_name.to_string(), instr.to_string());
+                }
             }
-            bail!("{err_msg}");
+            Err(err) => {
+                let stderr_tail = handle.stderr_snapshot();
+                handle.shutdown().await;
+                let err_msg = err.to_string();
+                if let Some(st) = self.statuses.write().get_mut(server_name) {
+                    st.state = "error".to_string();
+                    st.launch_mode = launch_mode;
+                    st.resolved_detail = resolved_detail;
+                    st.connected = false;
+                    st.last_latency_ms = Some(started.elapsed().as_millis() as u64);
+                    st.last_error = Some(err_msg.clone());
+                    st.stderr_tail = stderr_tail;
+                    st.updated_at = Utc::now();
+                }
+                bail!("{err_msg}");
+            }
         }
 
         let _ = handle
@@ -1465,12 +1675,28 @@ impl DownstreamMcpHub {
         Ok(handle)
     }
 
+    fn persist_runtime_state(&self) -> Result<()> {
+        let disabled_servers = self.disabled_servers.read().clone();
+        let state = DownstreamPersistedState { disabled_servers };
+        if let Some(parent) = self.state_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(&state)?;
+        let tmp = self
+            .state_path
+            .with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &self.state_path)?;
+        Ok(())
+    }
+
     fn persist_disk_cache(&self) {
         let mut out = DiskToolsCache {
             schema_version: TOOLS_CACHE_SCHEMA_VERSION,
             servers: HashMap::new(),
         };
         let cached = self.cached_tools.read();
+        let cached_instr = self.cached_instructions.read();
         for (name, tools) in cached.iter() {
             if let Some(fp) = self.fingerprints.get(name) {
                 out.servers.insert(
@@ -1479,6 +1705,7 @@ impl DownstreamMcpHub {
                         spec_fingerprint: fp.clone(),
                         updated_at: Utc::now(),
                         tools: tools.clone(),
+                        instructions: cached_instr.get(name).cloned(),
                     },
                 );
             }
@@ -1590,8 +1817,11 @@ fn format_stderr_hint(tail: &VecDeque<String>) -> String {
 fn terminate_process_tree(pid: u32) {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1670,6 +1900,15 @@ pub fn resolve_stdio_launch(
         launch_mode: "direct".to_string(),
         detail: format!("{cmd_str} {}", spec.args.join(" ")),
     })
+}
+
+fn effective_init_timeout_ms(base_ms: u64, is_cold_npx: bool) -> u64 {
+    let adjusted = if is_cold_npx {
+        base_ms.max(COLD_NPX_MIN_INIT_TIMEOUT_MS)
+    } else {
+        base_ms
+    };
+    adjusted.clamp(2_000, 300_000)
 }
 
 fn is_npx_command(cmd_str: &str) -> bool {
@@ -2070,5 +2309,91 @@ mod tests {
             &[tmp.path().to_path_buf()],
         );
         assert!(mismatch.is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_and_persistent_disable_block_connect_search_and_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut servers = HashMap::new();
+        servers.insert(
+            "demo".to_string(),
+            DownstreamServerSpec {
+                command: Some("nonexistent-mcp-bin-for-test".to_string()),
+                args: vec![],
+                env: HashMap::new(),
+                url: None,
+                headers: HashMap::new(),
+                disabled: false,
+                prewarm: Some(false),
+                init_timeout_ms: None,
+                call_timeout_ms: None,
+            },
+        );
+        let cfg = DownstreamMcpConfig {
+            auto_import_local_configs: false,
+            prewarm_on_startup: false,
+            servers,
+            ..DownstreamMcpConfig::default()
+        };
+
+        let hub = DownstreamMcpHub::from_config(&cfg, tmp.path());
+        hub.cached_tools.write().insert(
+            "demo".to_string(),
+            vec![DownstreamToolInfo {
+                full_name: "mcp__demo__ping".to_string(),
+                server_name: "demo".to_string(),
+                tool_name: "ping".to_string(),
+                description: "ping demo".to_string(),
+                input_schema: json!({"type": "object"}),
+            }],
+        );
+
+        // Stop blocks ToolSearch results, call_tool, and refresh_servers("all").
+        hub.stop_server("demo").await.unwrap();
+        let st = hub.server_statuses();
+        assert_eq!(st[0].state, "stopped");
+        assert!(st[0].enabled);
+        let (hits, errs) = hub.search_tools("ping", 10, true).await;
+        assert!(hits.is_empty());
+        assert!(errs.is_empty());
+        assert!(
+            hub.call_tool("mcp__demo__ping", json!({}))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("stopped")
+        );
+        assert!(hub.refresh_servers("all").await.is_empty());
+
+        // Disable persists across reload into downstream_state.json.
+        hub.set_server_enabled("demo", false).await.unwrap();
+        let reloaded = DownstreamMcpHub::from_config(&cfg, tmp.path());
+        let st_reloaded = reloaded.server_statuses();
+        assert_eq!(st_reloaded[0].state, "disabled");
+        assert!(!st_reloaded[0].enabled);
+        assert!(
+            reloaded
+                .call_tool("mcp__demo__ping", json!({}))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("disabled")
+        );
+        assert!(
+            reloaded
+                .start_server("demo")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("disabled")
+        );
+    }
+
+    #[test]
+    fn cold_npx_extends_init_timeout_floor_to_180s() {
+        assert_eq!(effective_init_timeout_ms(60_000, true), 180_000);
+        assert_eq!(effective_init_timeout_ms(240_000, true), 240_000);
+        assert_eq!(effective_init_timeout_ms(60_000, false), 60_000);
+        assert_eq!(effective_init_timeout_ms(500_000, true), 300_000);
     }
 }

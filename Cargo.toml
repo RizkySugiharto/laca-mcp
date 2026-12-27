@@ -1,8 +1,8 @@
 [package]
 name = "local-agentic-coding-assistant-mcp"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
-description = "Single-binary Rust MCP server connecting Gemini Web and local stdio MCP clients to your computer with embedded OAuth 2.1, Tailscale Funnel, Tree-sitter RepoMap, local Skills, and a 13-tool hybrid batch harness."
+description = "Single-binary Rust MCP server connecting Gemini Web and local stdio MCP clients to your computer with embedded OAuth 2.1, Tailscale Funnel, Tree-sitter RepoMap, local Skills, and a 15-tool hybrid batch & Code Mode harness."
 license = "PolyForm-Noncommercial-1.0.0"
 license-file = "LICENSE"
 repository = "https://github.com/RizkySugiharto/laca-mcp"

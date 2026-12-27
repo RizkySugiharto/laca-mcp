@@ -305,6 +305,8 @@ async fn full_gemini_web_oauth_and_12_tool_e2e_flow() {
         "Edit",
         "Glob",
         "Grep",
+        "McpBatch",
+        "McpScript",
         "Monitor",
         "Read",
         "RepoMap",
@@ -1080,6 +1082,112 @@ rl.on('line', (line) => {{
     assert!(mon_txt.contains("status=Completed"));
     assert!(mon_txt.contains("very-slow-done!"));
 
+    // 4b. Dedicated `McpBatch` tool with top-level `server` shorthand, sequential mode, compact output,
+    //     step_delay_ms, and direct `mcp__*` shorthand inside `Batch`.
+    let mcp_batch_res = mcp_call(
+        &client,
+        &base,
+        "",
+        "http-client-1",
+        "tools/call",
+        json!({
+            "name": "McpBatch",
+            "arguments": {
+                "server": "mock-chrome",
+                "mode": "sequential",
+                "output_mode": "compact",
+                "step_delay_ms": 20,
+                "calls": [
+                    { "id": "s1", "tool": "fast_echo", "arguments": { "msg": "alpha" } },
+                    { "id": "s2", "tool": "fast_echo", "arguments": { "msg": "beta" } },
+                    { "id": "s3", "tool": "fast_echo", "arguments": { "msg": "gamma" } }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(mcp_batch_res["result"]["isError"], false);
+    let mb_txt = mcp_batch_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(mb_txt.contains("mode=sequential, executed=3, ok=3, errors=0"));
+    assert!(mb_txt.contains("echo:alpha"));
+    assert!(mb_txt.contains("echo:gamma"));
+
+    // 4c. `McpBatch` exceeding sync_wait_ms auto-promotes the whole sequential pipeline to Monitor (`mcp-<id>`)
+    let mb_bg = mcp_call(
+        &client,
+        &base,
+        "",
+        "http-client-1",
+        "tools/call",
+        json!({
+            "name": "McpBatch",
+            "arguments": {
+                "server": "mock-chrome",
+                "mode": "sequential",
+                "sync_wait_ms": 1200,
+                "calls": [
+                    { "id": "k1", "tool": "fast_echo", "arguments": { "msg": "before-slow" } },
+                    { "id": "k2", "tool": "very_slow", "arguments": {} }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(mb_bg["result"]["isError"], false);
+    let mb_bg_txt = mb_bg["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        mb_bg_txt.contains("auto-promoted to background"),
+        "expected McpBatch background promotion:\n{mb_bg_txt}"
+    );
+    let mb_tid = mb_bg_txt
+        .lines()
+        .find_map(|l| l.strip_prefix("- task_id: "))
+        .expect("missing task_id in McpBatch background handoff")
+        .trim()
+        .to_string();
+    let mb_mon = mcp_call(
+        &client,
+        &base,
+        "",
+        "http-client-1",
+        "tools/call",
+        json!({
+            "name": "Monitor",
+            "arguments": { "action": "poll", "task_id": mb_tid, "wait_ms": 8000 }
+        }),
+    )
+    .await;
+    assert_eq!(mb_mon["result"]["isError"], false);
+    let mb_mon_txt = mb_mon["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(mb_mon_txt.contains("status=Completed"));
+    assert!(mb_mon_txt.contains("before-slow"));
+    assert!(mb_mon_txt.contains("very-slow-done!"));
+
+    // 4d. `Batch` supports direct `mcp__<server>__<tool>` step shorthand + `delay_ms`
+    let direct_batch = mcp_call(
+        &client,
+        &base,
+        "",
+        "http-client-1",
+        "tools/call",
+        json!({
+            "name": "Batch",
+            "arguments": {
+                "mode": "sequential",
+                "steps": [
+                    { "id": "d1", "tool": "mcp__mock-chrome__fast_echo", "arguments": { "msg": "direct-1" }, "delay_ms": 15 },
+                    { "id": "d2", "tool": "mcp__mock-chrome__fast_echo", "arguments": { "msg": "direct-2" } }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(direct_batch["result"]["isError"], false);
+    let db_txt = direct_batch["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(db_txt.contains("ok=2, errors=0"));
+    assert!(db_txt.contains("echo:direct-1"));
+    assert!(db_txt.contains("echo:direct-2"));
+
     // 5. Crash & automatic one-shot reconnect recovery
     let rec_res = mcp_call(
         &client,
@@ -1618,4 +1726,723 @@ async fn access_scopes_loopback_api_and_live_enforcement() {
     )
     .await;
     assert_eq!(read_after["result"]["isError"], json!(false));
+}
+
+#[tokio::test]
+async fn mcp_script_code_mode_and_mcp_batch_declarative_loops_e2e() {
+    use laca::config::DownstreamServerSpec;
+    use laca::recommendations::deps::{find_node_runtime, find_python_runtime};
+
+    // Requires Node >= 20 to run both the mock downstream MCP server and JS McpScript tests.
+    if find_node_runtime(20).is_none() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let mock_script = tmp.path().join("mock_loop_mcp.mjs");
+    std::fs::write(
+        &mock_script,
+        r#"import readline from 'node:readline';
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let callCounter = 0;
+let pollCounter = 0;
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\n');
+}
+
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let req;
+  try { req = JSON.parse(trimmed); } catch { return; }
+  const { id, method, params } = req;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: '2025-03-26',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'mock-loop', version: '1.0.0' },
+        instructions: 'Use add_point or screenshot for loop automation.'
+      }
+    });
+  } else if (method === 'tools/list') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        tools: [
+          { name: 'add_point', description: 'Add x+y and return JSON', inputSchema: { type: 'object', properties: { x: { type: 'integer' }, y: { type: 'integer' } } } },
+          { name: 'screenshot', description: 'Return text + PNG image block', inputSchema: { type: 'object', properties: {} } },
+          { name: 'counter_poll', description: 'Returns READY_DONE on 3rd call', inputSchema: { type: 'object', properties: {} } }
+        ]
+      }
+    });
+  } else if (method === 'tools/call') {
+    const name = params?.name;
+    const args = params?.arguments || {};
+    if (name === 'add_point') {
+      callCounter += 1;
+      const sum = Number(args.x || 0) + Number(args.y || 0);
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify({ sum, count: callCounter }) }],
+          isError: false
+        }
+      });
+    } else if (name === 'screenshot') {
+      // Tiny valid 1x1 PNG base64
+      const tinyPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [
+            { type: 'text', text: 'captured 1x1 png' },
+            { type: 'image', mimeType: 'image/png', data: tinyPng }
+          ],
+          isError: false
+        }
+      });
+    } else if (name === 'counter_poll') {
+      pollCounter += 1;
+      const msg = pollCounter >= 3 ? `READY_DONE_AT_${pollCounter}` : `pending_${pollCounter}`;
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: msg }], isError: false }
+      });
+    }
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.server.require_oauth = false;
+    cfg.skills.auto_discover_global = false;
+    cfg.skills.auto_discover_project = false;
+    cfg.downstream_mcp.auto_import_local_configs = false;
+    cfg.downstream_mcp.prewarm_on_startup = false;
+    cfg.agent.notify_on_complete = false;
+    cfg.script.max_nesting_depth = 2;
+    cfg.downstream_mcp.servers.insert(
+        "mock-loop".to_string(),
+        DownstreamServerSpec {
+            command: Some("node".to_string()),
+            args: vec![mock_script.to_string_lossy().into_owned()],
+            ..Default::default()
+        },
+    );
+
+    let (base, _state) = spawn_test_server(cfg, &data_dir, &work_dir).await;
+    let client = reqwest::Client::new();
+
+    // 1. Declarative `McpBatch` loops, vars, save_as, when_contains, and until_contains polling
+    let mb_loop = mcp_call(
+        &client,
+        &base,
+        "",
+        "script-e2e-1",
+        "tools/call",
+        json!({
+            "name": "McpBatch",
+            "arguments": {
+                "server": "mock-loop",
+                "mode": "sequential",
+                "vars": { "base_y": 10 },
+                "calls": [
+                    {
+                        "id": "sum-each",
+                        "tool": "add_point",
+                        "for_each": [1, 2, 3],
+                        "arguments": { "x": "{{item}}", "y": "{{base_y}}" },
+                        "save_as": "last_pt"
+                    },
+                    {
+                        "id": "skip-me",
+                        "tool": "add_point",
+                        "when_var": "last_pt.sum",
+                        "when_contains": "999",
+                        "arguments": { "x": 1, "y": 1 }
+                    },
+                    {
+                        "id": "use-saved",
+                        "tool": "add_point",
+                        "when_var": "last_pt.sum",
+                        "when_contains": "13",
+                        "arguments": { "x": "{{last_pt.sum}}", "y": 7 },
+                        "save_as": "final_pt"
+                    },
+                    {
+                        "id": "poll-ready",
+                        "tool": "counter_poll",
+                        "arguments": {},
+                        "until_contains": "READY_DONE",
+                        "max_attempts": 5,
+                        "delay_ms": 15
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(mb_loop["result"]["isError"], false);
+    let mb_loop_txt = mb_loop["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        mb_loop_txt.contains("ok=5, errors=0, skipped=1"),
+        "unexpected McpBatch declarative loop output:\n{mb_loop_txt}"
+    );
+    assert!(mb_loop_txt.contains("\"sum\":20"));
+    assert!(mb_loop_txt.contains("READY_DONE_AT_3"));
+
+    // 2. JavaScript `McpScript` executing 12 looped downstream calls + image extraction + core Write/Read + checkpoint
+    let js_res = mcp_call(
+        &client,
+        &base,
+        "",
+        "script-e2e-1",
+        "tools/call",
+        json!({
+            "name": "McpScript",
+            "arguments": {
+                "language": "javascript",
+                "args": { "frames": 12 },
+                "code": r#"
+let total = 0;
+for (let i = 1; i <= ARGS.frames; i++) {
+  const r = await mcp.call('mock-loop', 'add_point', { x: i, y: 100 });
+  if (!r.ok) throw new Error(r.error);
+  total += r.json.sum;
+}
+const shot = await mcp.call('mock-loop', 'screenshot', {});
+const imgBytes = shot.images[0].bytes().length;
+const batchRes = await mcp.batch([
+  ['mock-loop', 'add_point', { x: 2, y: 3 }],
+  ['mock-loop', 'add_point', { x: 4, y: 5 }]
+], { mode: 'parallel' });
+await mcp.call('Write', { file_path: 'js_out.txt', content: `total=${total},img=${imgBytes}` });
+const readBack = await mcp.call('Read', { file_path: 'js_out.txt', force: true });
+await mcp.checkpoint('js_progress', { frames: ARGS.frames, total });
+const cp = await mcp.getCheckpoint('js_progress');
+return { total, imgBytes, batchSums: batchRes.map((b) => b.json.sum), readOk: readBack.text.includes(`total=${total}`), cp };
+"#
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        js_res["result"]["isError"],
+        false,
+        "JS McpScript failed: {js_res}"
+    );
+    let js_txt = js_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(js_txt.contains("calls=17"), "expected 17 bridged calls:\n{js_txt}");
+    assert!(js_txt.contains("\"total\": 1278"), "expected sum 1278:\n{js_txt}");
+    assert!(js_txt.contains("\"readOk\": true"), "expected readOk:\n{js_txt}");
+    assert!(js_txt.contains("\"imgBytes\": 68"), "expected 68-byte PNG:\n{js_txt}");
+
+    // 3. Verify every individual bridged call was logged to loopback dashboard Events with lazy JSON details
+    let status_json: Value = client
+        .get(format!("{base}/api/local/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let events = status_json["events"].as_array().unwrap();
+    let script_calls: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["kind"] == "script.call")
+        .collect();
+    assert!(
+        script_calls.len() >= 17,
+        "expected >= 17 individual script.call dashboard events, got {}",
+        script_calls.len()
+    );
+    let sample_id = script_calls[0]["id"].as_u64().unwrap();
+    let detail_resp: Value = client
+        .get(format!("{base}/api/local/events/{sample_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail_resp["ok"], true);
+    assert_eq!(detail_resp["event"]["id"], sample_id);
+    assert!(detail_resp["detail"]["request"].is_object());
+    assert!(detail_resp["detail"]["response"].is_object());
+
+    // 4. `McpScript` auto-promotion to `Monitor` (`script-<id>`) when exceeding `sync_wait_ms`
+    let slow_js = mcp_call(
+        &client,
+        &base,
+        "",
+        "script-e2e-1",
+        "tools/call",
+        json!({
+            "name": "McpScript",
+            "arguments": {
+                "language": "javascript",
+                "sync_wait_ms": 1000,
+                "code": "await mcp.log('halfway'); await mcp.sleep(1500); return { promoted: true };"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(slow_js["result"]["isError"], false);
+    let slow_txt = slow_js["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        slow_txt.contains("auto-promoted to background"),
+        "expected McpScript auto-promotion:\n{slow_txt}"
+    );
+    let script_tid = slow_txt
+        .lines()
+        .find_map(|l| l.strip_prefix("- task_id: "))
+        .expect("missing script task_id")
+        .trim()
+        .to_string();
+    assert!(script_tid.starts_with("script-"));
+
+    let mon_script = mcp_call(
+        &client,
+        &base,
+        "",
+        "script-e2e-1",
+        "tools/call",
+        json!({
+            "name": "Monitor",
+            "arguments": { "action": "poll", "task_id": script_tid, "wait_ms": 10000 }
+        }),
+    )
+    .await;
+    assert_eq!(mon_script["result"]["isError"], false);
+    let mon_script_txt = mon_script["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(mon_script_txt.contains("status=Completed"));
+    assert!(mon_script_txt.contains("\"promoted\": true"));
+
+    // 5. Python `McpScript` + bounded nesting depth check (depth 0 -> depth 1 OK -> depth 2 rejected)
+    if find_python_runtime(3, 10).is_some() {
+        let py_res = mcp_call(
+            &client,
+            &base,
+            "",
+            "script-e2e-1",
+            "tools/call",
+            json!({
+                "name": "McpScript",
+                "arguments": {
+                    "language": "python",
+                    "args": { "n": 5 },
+                    "code": r#"
+vals = []
+for i in range(1, ARGS["n"] + 1):
+    r = mcp.call("mock-loop", "add_point", {"x": i, "y": 50})
+    assert r.ok
+    vals.append(r.json["sum"])
+shot = mcp.call("mock-loop", "screenshot", {})
+assert len(shot.images) == 1 and len(shot.images[0].bytes()) == 68
+# Nested depth-1 McpScript succeeds, while depth-2 inside it must fail cleanly:
+inner = mcp.call("McpScript", {
+    "language": "python",
+    "code": "deep = mcp.call('McpScript', {'language': 'python', 'code': 'print(1)'}); mcp.result({'deep_ok': deep.ok, 'deep_err': deep.error})"
+})
+assert inner.ok, inner.error
+mcp.result({"vals": vals, "inner_has_limit_err": "nesting depth limit reached" in inner.text})
+"#
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            py_res["result"]["isError"],
+            false,
+            "Python McpScript failed: {py_res}"
+        );
+        let py_txt = py_res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(py_txt.contains("\"inner_has_limit_err\": true"), "unexpected Python output:\n{py_txt}");
+        assert!(py_txt.contains("55"), "unexpected Python vals:\n{py_txt}");
+    }
+}
+
+#[tokio::test]
+async fn anti_call_limit_compact_discovery_tools_array_vision_and_budget_handoff_e2e() {
+    use laca::config::DownstreamServerSpec;
+    use laca::recommendations::deps::{find_node_runtime, find_python_runtime};
+
+    if find_node_runtime(20).is_none() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let mock_script = tmp.path().join("mock_vis_mcp.mjs");
+    std::fs::write(
+        &mock_script,
+        r#"import readline from 'node:readline';
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\n');
+}
+
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let req;
+  try { req = JSON.parse(trimmed); } catch { return; }
+  const { id, method, params } = req;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: '2025-03-26',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'mock-vis', version: '1.0.0' },
+        instructions: 'Visual mock server for testing.'
+      }
+    });
+  } else if (method === 'tools/list') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        tools: [
+          {
+            name: 'take_shot',
+            description: 'Capture screenshot image',
+            inputSchema: {
+              type: 'object',
+              properties: { label: { type: 'string' }, scale: { type: 'number' } },
+              required: ['label']
+            }
+          },
+          {
+            name: 'click_btn',
+            description: 'Click UI button',
+            inputSchema: {
+              type: 'object',
+              properties: { x: { type: 'integer' }, y: { type: 'integer' } },
+              required: ['x', 'y']
+            }
+          },
+          {
+            name: 'open_app',
+            description: 'Open desktop app',
+            inputSchema: {
+              type: 'object',
+              properties: { name: { type: 'string' } },
+              required: ['name']
+            }
+          }
+        ]
+      }
+    });
+  } else if (method === 'tools/call') {
+    const name = params?.name;
+    if (name === 'take_shot') {
+      const tinyPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [
+            { type: 'text', text: 'screenshot captured ok' },
+            { type: 'image', mimeType: 'image/png', data: tinyPng }
+          ],
+          isError: false
+        }
+      });
+    } else {
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: `ok:${name}` }], isError: false }
+      });
+    }
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    // Mock OpenAI HTTP LLM server that verifies multimodal image_url arrival, returns 400 once
+    // to exercise automatic text fallback, then finishes cleanly.
+    let saw_image = Arc::new(AtomicUsize::new(0));
+    let saw_image_c = saw_image.clone();
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm_calls_c = llm_calls.clone();
+    let mock_llm = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let step = llm_calls_c.fetch_add(1, Ordering::SeqCst);
+            let saw_img = saw_image_c.clone();
+            async move {
+                let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                let has_img = msgs.iter().any(|m| {
+                    m["content"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|p| p["type"] == "image_url"))
+                });
+                if has_img {
+                    saw_img.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(json!({ "error": { "message": "image_url not supported by this model" } })),
+                    );
+                }
+                if step == 0 {
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "call_shot_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "ToolSearch",
+                                            "arguments": "{\"invoke_tool\":\"mcp__mock-vis__take_shot\",\"invoke_args\":{\"label\":\"home\"}}"
+                                        }
+                                    }]
+                                }
+                            }]
+                        })),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "vision fallback succeeded after screenshot"
+                                }
+                            }]
+                        })),
+                    )
+                }
+            }
+        }),
+    );
+    let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(llm_listener, mock_llm).await.unwrap();
+    });
+
+    let mut cfg = AppConfig::default();
+    cfg.server.require_oauth = false;
+    cfg.server.estimated_web_call_limit = 5;
+    cfg.server.budget_warn_at = 4;
+    cfg.server.budget_handoff_at = 5;
+    cfg.skills.auto_discover_global = false;
+    cfg.skills.auto_discover_project = false;
+    cfg.downstream_mcp.auto_import_local_configs = false;
+    cfg.downstream_mcp.prewarm_on_startup = false;
+    cfg.agent.default_backend = "http".into();
+    cfg.agent.api_base_url = Some(format!("http://{llm_addr}/v1"));
+    cfg.agent.default_model = "mock-vision-fallback".into();
+    cfg.agent.vision_enabled = true;
+    cfg.agent.notify_on_complete = false;
+    cfg.downstream_mcp.servers.insert(
+        "mock-vis".to_string(),
+        DownstreamServerSpec {
+            command: Some("node".to_string()),
+            args: vec![mock_script.to_string_lossy().into_owned()],
+            ..Default::default()
+        },
+    );
+
+    let (base, _state) = spawn_test_server(cfg, &data_dir, &work_dir).await;
+    let client = reqwest::Client::new();
+
+    // 1. Compact ToolSearch signatures by default (no raw `inputSchema:`), full when requested
+    let ts_compact = mcp_call(
+        &client,
+        &base,
+        "",
+        "anti-lim-1",
+        "tools/call",
+        json!({ "name": "ToolSearch", "arguments": { "query": "mock-vis" } }),
+    )
+    .await;
+    assert_eq!(ts_compact["result"]["isError"], false);
+    let tsc_txt = ts_compact["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        tsc_txt.contains("`mcp__mock-vis__take_shot(label: string, scale?: num)`"),
+        "expected compact typed signature:\n{tsc_txt}"
+    );
+    assert!(
+        !tsc_txt.contains("inputSchema:"),
+        "compact mode must omit raw JSON inputSchema:\n{tsc_txt}"
+    );
+
+    let ts_full = mcp_call(
+        &client,
+        &base,
+        "",
+        "anti-lim-1",
+        "tools/call",
+        json!({ "name": "ToolSearch", "arguments": { "query": "mock-vis", "schema_mode": "full" } }),
+    )
+    .await;
+    assert!(
+        ts_full["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("inputSchema:")
+    );
+
+    // 2. McpScript `mcp.tools()` returns iterable Array/list with `.tools` and `.instructions` (fixes script-b88dadde crash)
+    let js_tools = mcp_call(
+        &client,
+        &base,
+        "",
+        "anti-lim-1",
+        "tools/call",
+        json!({
+            "name": "McpScript",
+            "arguments": {
+                "language": "javascript",
+                "code": r#"
+const tools = await mcp.tools('mock-vis');
+const filtered = tools.filter((t) => t.name === 'take_shot');
+return { arrLen: tools.length, propLen: tools.tools.length, filteredLen: filtered.length, instr: tools.instructions };
+"#
+            }
+        }),
+    )
+    .await;
+    assert_eq!(js_tools["result"]["isError"], false, "JS mcp.tools failed: {js_tools}");
+    let js_tools_txt = js_tools["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(js_tools_txt.contains("\"arrLen\": 3"));
+    assert!(js_tools_txt.contains("\"propLen\": 3"));
+    assert!(js_tools_txt.contains("\"filteredLen\": 1"));
+    assert!(js_tools_txt.contains("Visual mock server"));
+
+    if find_python_runtime(3, 10).is_some() {
+        let py_tools = mcp_call(
+            &client,
+            &base,
+            "",
+            "anti-lim-py",
+            "tools/call",
+            json!({
+                "name": "McpScript",
+                "arguments": {
+                    "language": "python",
+                    "code": r#"
+tools = mcp.tools("mock-vis")
+names = [t["name"] for t in tools]
+assert len(tools) == 3 and len(tools.tools) == 3 and len(tools["tools"]) == 3
+mcp.result({"names": names, "instr": tools.instructions})
+"#
+                }
+            }),
+        )
+        .await;
+        assert_eq!(py_tools["result"]["isError"], false, "Python mcp.tools failed: {py_tools}");
+    }
+
+    // 3. Agent HTTP loop forwards screenshot image_url AND falls back to text cleanly on HTTP 400
+    // (This is call #4 on `anti-lim-1`, which also triggers the soft budget nudge at warn_at=4!)
+    let ag_vis = mcp_call(
+        &client,
+        &base,
+        "",
+        "anti-lim-1",
+        "tools/call",
+        json!({
+            "name": "Agent",
+            "arguments": {
+                "description": "Take screenshot and verify",
+                "prompt": "Capture a screenshot with mock-vis and report back.",
+                "max_turns": 0
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ag_vis["result"]["isError"], false, "Agent vision test failed: {ag_vis}");
+    let ag_txt = ag_vis["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(ag_txt.contains("vision fallback succeeded"), "unexpected Agent output:\n{ag_txt}");
+    assert_eq!(saw_image.load(Ordering::SeqCst), 1, "expected 1 multimodal image_url request before fallback");
+    assert!(
+        ag_txt.contains("[laca budget: 4/~5 web tool calls used"),
+        "expected call-budget telemetry nudge at call 4:\n{ag_txt}"
+    );
+
+    // 4. Budget-aware Monitor handoff (call #5 on `anti-lim-1` hits handoff_at=5 while task is still running)
+    let bg_script = mcp_call(
+        &client,
+        &base,
+        "",
+        "anti-lim-handoff",
+        "tools/call",
+        json!({
+            "name": "McpScript",
+            "arguments": {
+                "language": "javascript",
+                "run_in_background": true,
+                "code": "await mcp.sleep(4000); return { done: true };"
+            }
+        }),
+    )
+    .await;
+    let bg_txt = bg_script["result"]["content"][0]["text"].as_str().unwrap();
+    let tid = bg_txt
+        .lines()
+        .find_map(|l| l.strip_prefix("- task_id: "))
+        .expect("missing task_id")
+        .trim()
+        .to_string();
+
+    // Poll from `anti-lim-1` (call #5 >= budget_handoff_at=5) while task is still running -> triggers STOP POLLING handoff!
+    let mon_handoff = mcp_call(
+        &client,
+        &base,
+        "",
+        "anti-lim-1",
+        "tools/call",
+        json!({
+            "name": "Monitor",
+            "arguments": { "action": "poll", "task_id": tid, "wait_ms": 500 }
+        }),
+    )
+    .await;
+    assert_eq!(mon_handoff["result"]["isError"], false);
+    let mh_txt = mon_handoff["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        mh_txt.contains("[laca budget handoff: 5/~5 web calls used"),
+        "expected graceful Monitor STOP POLLING handoff:\n{mh_txt}"
+    );
+    assert!(mh_txt.contains("STOP polling now"));
+
+    // Stop background task cleanly
+    let _ = mcp_call(
+        &client,
+        &base,
+        "",
+        "anti-lim-handoff",
+        "tools/call",
+        json!({ "name": "Monitor", "arguments": { "action": "stop", "task_id": tid } }),
+    )
+    .await;
 }

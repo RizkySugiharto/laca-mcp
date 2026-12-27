@@ -1,33 +1,37 @@
 use crate::mcp::downstream::{CallToolOptions, parse_downstream_tool_name};
 use crate::security::AccessMode;
 use crate::state::{AppState, TaskKind, TaskStatus};
+use crate::tools::mcp_batch::{McpBatchArgs, McpBatchCallItem};
 use anyhow::{Context, Result, bail};
-use futures_util::future::join_all;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
-
-const MAX_TOOL_SEARCH_BATCH_CALLS: usize = 8;
-
-#[derive(Debug, Deserialize)]
-struct ToolCallItem {
-    id: Option<String>,
-    tool: String,
-    #[serde(default)]
-    arguments: Value,
-}
 
 #[derive(Debug, Deserialize)]
 struct ToolSearchArgs {
     query: Option<String>,
     max_results: Option<usize>,
+    /// Schema formatting for discovery: "compact" (default typed signatures, ~5x smaller, avoids spillover)
+    /// or "full" (raw JSON inputSchema per tool; also used automatically for `select:<tool>` queries).
+    schema_mode: Option<String>,
     invoke_tool: Option<String>,
     #[serde(default)]
     invoke_args: Value,
-    /// Batch invoke up to 8 downstream MCP or deferred built-in tools concurrently in 1 turn.
-    calls: Option<Vec<ToolCallItem>>,
+    /// Optional default downstream server name for `calls[]` shorthand (e.g. "computer-use").
+    server: Option<String>,
+    /// Batch invoke up to 100 downstream MCP or deferred built-in tools in 1 turn.
+    calls: Option<Vec<McpBatchCallItem>>,
+    /// Execution mode for `calls[]`: "sequential" (default) or "parallel".
+    mode: Option<String>,
+    /// Default pause in ms between consecutive sequential calls (0..=30000).
+    step_delay_ms: Option<u64>,
+    /// Stop remaining sequential calls on first error (default true).
+    stop_on_error: Option<bool>,
+    /// Result formatting for `calls[]`: "full" | "compact" | "last_only".
+    output_mode: Option<String>,
     /// Override call timeout in ms (1000..=300000; resets on MCP notifications/progress).
     timeout_ms: Option<u64>,
     /// Start downstream MCP invocation asynchronously and return an `mcp-<id>` handle immediately.
@@ -100,58 +104,29 @@ pub async fn execute_with_sync_cap(
         return Ok(out);
     }
 
-    // 2. Concurrent multi-call batch mode (`calls[]`)
+    // 2. High-capacity multi-call batch mode (`calls[]`, delegates to shared McpBatch engine)
     if let Some(calls) = args.calls {
-        if calls.is_empty() {
-            bail!("ToolSearch 'calls' array must contain at least 1 call");
-        }
-        if calls.len() > MAX_TOOL_SEARCH_BATCH_CALLS {
-            bail!(
-                "ToolSearch 'calls' supports at most {MAX_TOOL_SEARCH_BATCH_CALLS} calls per turn (got {})",
-                calls.len()
-            );
-        }
-        let run_bg = args.run_in_background.unwrap_or(false);
-        let timeout_ms = args.timeout_ms;
-        let started = Instant::now();
-        let futs = calls.into_iter().enumerate().map(|(idx, item)| {
-            let st = state.clone();
-            let sid = session_id.to_string();
-            async move {
-                let label = item
-                    .id
-                    .unwrap_or_else(|| format!("c{}", idx + 1));
-                let tool = item.tool.trim().to_string();
-                let res = invoke_single_tool(
-                    st,
-                    &sid,
-                    &tool,
-                    item.arguments,
-                    timeout_ms,
-                    run_bg,
-                    sync_cap_override_ms,
-                )
-                .await;
-                (idx + 1, label, tool, res)
-            }
-        });
-        let outcomes = join_all(futs).await;
-        let ok_count = outcomes.iter().filter(|(_, _, _, r)| r.is_ok()).count();
-        let err_count = outcomes.len().saturating_sub(ok_count);
-        let mut out = format!(
-            "=== ToolSearch Batch ({} calls, ok={ok_count}, errors={err_count}, {}ms) ===\n",
-            outcomes.len(),
-            started.elapsed().as_millis()
-        );
-        for (i, label, tool, res) in outcomes {
-            match res {
-                Ok(body) => out.push_str(&format!("\n--- Call {i} [{label} | {tool}] ok ---\n{body}\n")),
-                Err(e) => out.push_str(&format!("\n--- Call {i} [{label} | {tool}] ERROR ---\n{e:#}\n")),
-            }
-        }
-        return Ok(state
-            .spillovers
-            .compact_or_spill("ToolSearch", "batch-calls", &out, 22_000));
+        let batch_args = McpBatchArgs {
+            server: args.server,
+            calls,
+            mode: args.mode,
+            vars: None,
+            repeat: None,
+            max_iterations: None,
+            step_delay_ms: args.step_delay_ms,
+            stop_on_error: args.stop_on_error,
+            output_mode: args.output_mode,
+            timeout_ms: args.timeout_ms,
+            sync_wait_ms: None,
+            run_in_background: args.run_in_background,
+        };
+        return crate::tools::mcp_batch::execute_parsed(
+            state,
+            session_id,
+            batch_args,
+            sync_cap_override_ms,
+        )
+        .await;
     }
 
     // 3. Direct invoke mode (`invoke_tool`)
@@ -171,8 +146,14 @@ pub async fn execute_with_sync_cap(
 
     // 4. Discovery & search mode
     let query = args.query.as_deref().unwrap_or("list").trim();
-    let max_results = args.max_results.unwrap_or(8).clamp(1, 30);
     let q_low = query.to_lowercase();
+    let configured_servers = state.downstream.configured_server_names();
+    let exact_server_match = configured_servers
+        .iter()
+        .find(|s| s.eq_ignore_ascii_case(&q_low))
+        .cloned();
+    let default_limit = if exact_server_match.is_some() { 50 } else { 15 };
+    let max_results = args.max_results.unwrap_or(default_limit).clamp(1, 60);
 
     let mut out = String::new();
 
@@ -204,7 +185,6 @@ pub async fn execute_with_sync_cap(
     }
 
     // Downstream local MCP servers (disk-cached + parallel non-blocking probe on cache miss)
-    let configured_servers = state.downstream.configured_server_names();
     let (mcp_hits, mcp_errors) = state
         .downstream
         .search_tools(query, max_results, !configured_servers.is_empty())
@@ -230,20 +210,69 @@ pub async fn execute_with_sync_cap(
         "## Downstream Local MCP Servers ({} configured: {status_summary})\n",
         configured_servers.len()
     ));
+
+    // Surface downstream server initialize `instructions` when inspecting a specific server
+    // (e.g. `computer-use`'s native `run_steps` & workflow guidance) so the caller avoids blind trial calls.
+    let single_hit_server: Option<String> = exact_server_match.clone().or_else(|| {
+        let distinct: HashSet<&str> = mcp_hits.iter().map(|t| t.server_name.as_str()).collect();
+        if distinct.len() == 1 {
+            distinct.into_iter().next().map(str::to_string)
+        } else {
+            None
+        }
+    });
+    if let Some(ref srv) = single_hit_server
+        && let Some(instr) = state.downstream.server_instructions(srv)
+    {
+        let excerpt: String = instr.chars().take(2_000).collect();
+        let ellipsis = if instr.chars().count() > 2_000 { "..." } else { "" };
+        out.push_str(&format!(
+            "### Server Instructions (`{srv}`)\n{excerpt}{ellipsis}\n\n"
+        ));
+    }
+
     if !mcp_hits.is_empty() {
+        let wants_full_schema = match args.schema_mode.as_deref().map(str::trim) {
+            Some(m) if m.eq_ignore_ascii_case("full") => true,
+            Some(m) if m.eq_ignore_ascii_case("compact") => false,
+            _ => q_low.starts_with("select:") || mcp_hits.len() <= 2,
+        };
+        out.push_str(
+            "Tip: pack multi-step calls into ONE `McpBatch(server=\"<name>\", calls=[...])` (supports `vars`, `repeat`, `for_each`, `save_as`, `until_contains`), use `McpScript(language=\"python\"|\"javascript\", code=...)` for real loops & unlimited calls, or delegate complex/reactive multi-step goals to `Agent` in 1 call. Pass `schema_mode=\"full\"` or `query=\"select:<tool>\"` for raw JSON schemas.\n",
+        );
         for t in &mcp_hits {
-            let schema_compact = serde_json::to_string(&t.input_schema).unwrap_or_default();
-            let schema_short: String = schema_compact.chars().take(260).collect();
-            out.push_str(&format!(
-                "- `{}` — {}\n  inputSchema: `{}`\n",
-                t.full_name,
-                t.description.chars().take(180).collect::<String>(),
-                schema_short
-            ));
+            if wants_full_schema {
+                let schema_compact = serde_json::to_string(&t.input_schema).unwrap_or_default();
+                let schema_short: String = schema_compact.chars().take(1_200).collect();
+                let schema_tail = if schema_compact.chars().count() > 1_200 {
+                    "..."
+                } else {
+                    ""
+                };
+                out.push_str(&format!(
+                    "- `{}` — {}\n  inputSchema: `{}{}`\n",
+                    t.full_name,
+                    t.description.chars().take(240).collect::<String>(),
+                    schema_short,
+                    schema_tail
+                ));
+            } else {
+                let sig = format_compact_signature(&t.input_schema);
+                let desc_short: String = t
+                    .description
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(150)
+                    .collect();
+                out.push_str(&format!("- `{}({})` — {desc_short}\n", t.full_name, sig));
+            }
         }
     } else if !configured_servers.is_empty() {
         out.push_str(
-            "Tip: mention a configured server name in `query` (e.g. `query: \"chrome-devtools\"`) or pass `refresh_server` to force-reconnect and refresh cached tool schemas.\n",
+            "Tip: mention a configured server name in `query` (e.g. `query: \"computer-use\"`) or pass `refresh_server` to force-reconnect and refresh cached tool schemas.\n",
         );
     }
     if !mcp_errors.is_empty() {
@@ -469,7 +498,7 @@ async fn invoke_downstream_mcp_tool(
     ))
 }
 
-async fn invoke_deferred_builtin(
+pub(crate) async fn invoke_deferred_builtin(
     state: Arc<AppState>,
     session_id: &str,
     name: &str,
@@ -577,7 +606,13 @@ async fn invoke_deferred_builtin(
 }
 
 async fn run_git(cwd: &std::path::Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd
         .current_dir(cwd)
         .args(args)
         .output()
@@ -593,12 +628,24 @@ async fn run_git(cwd: &std::path::Path, args: &[&str]) -> Result<String> {
     Ok(text)
 }
 
-fn format_mcp_tool_result(val: &Value) -> String {
+pub(crate) fn format_mcp_tool_result(val: &Value) -> String {
     if let Some(arr) = val.get("content").and_then(|v| v.as_array()) {
         let mut parts = Vec::new();
         for item in arr {
             if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
                 parts.push(txt.to_string());
+            } else if item.get("type").and_then(|v| v.as_str()) == Some("image") {
+                let mime = item
+                    .get("mimeType")
+                    .or_else(|| item.get("mime_type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("image/png");
+                let b64_len = item
+                    .get("data")
+                    .and_then(|v| v.as_str())
+                    .map(str::len)
+                    .unwrap_or(0);
+                parts.push(format!("[image: {mime}, {b64_len} base64 chars]"));
             } else {
                 parts.push(item.to_string());
             }
@@ -608,4 +655,116 @@ fn format_mcp_tool_result(val: &Value) -> String {
         }
     }
     serde_json::to_string_pretty(val).unwrap_or_else(|_| json!(val).to_string())
+}
+
+/// Format a JSON Schema object into a concise typed parameter signature (e.g.
+/// `bundle_id?: string, path?: string, wait_ms?: int`) so 40+ tool servers fit cleanly
+/// in ~4-5 KB without spilling over or triggering repeated discovery calls.
+pub(crate) fn format_compact_signature(schema: &Value) -> String {
+    let Some(props) = schema.get("properties").and_then(|v| v.as_object()) else {
+        return String::new();
+    };
+    if props.is_empty() {
+        return String::new();
+    }
+    let required: HashSet<&str> = schema
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+
+    let mut keys: Vec<&String> = props.keys().collect();
+    keys.sort_by(|a, b| {
+        let ra = required.contains(a.as_str());
+        let rb = required.contains(b.as_str());
+        rb.cmp(&ra).then_with(|| a.cmp(b))
+    });
+
+    const MAX_INLINE_PARAMS: usize = 12;
+    let mut parts = Vec::new();
+    for k in keys.iter().take(MAX_INLINE_PARAMS) {
+        let is_req = required.contains(k.as_str());
+        let ty = compact_schema_type(&props[*k]);
+        if is_req {
+            parts.push(format!("{k}: {ty}"));
+        } else {
+            parts.push(format!("{k}?: {ty}"));
+        }
+    }
+    if keys.len() > MAX_INLINE_PARAMS {
+        parts.push(format!("+{} more", keys.len() - MAX_INLINE_PARAMS));
+    }
+    parts.join(", ")
+}
+
+fn compact_schema_type(prop: &Value) -> String {
+    if let Some(enums) = prop.get("enum").and_then(|v| v.as_array())
+        && !enums.is_empty()
+        && enums.len() <= 4
+    {
+        let joined: Vec<String> = enums
+            .iter()
+            .map(|e| match e {
+                Value::String(s) => format!("\"{s}\""),
+                other => other.to_string(),
+            })
+            .collect();
+        let combined = joined.join("|");
+        if combined.len() <= 40 {
+            return combined;
+        }
+    }
+    match prop.get("type").and_then(|v| v.as_str()) {
+        Some("string") => "string".to_string(),
+        Some("integer") => "int".to_string(),
+        Some("number") => "num".to_string(),
+        Some("boolean") => "bool".to_string(),
+        Some("object") => "obj".to_string(),
+        Some("array") => {
+            let item_ty = prop
+                .get("items")
+                .map(compact_schema_type)
+                .unwrap_or_else(|| "any".to_string());
+            format!("{item_ty}[]")
+        }
+        _ => "any".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_signature_orders_required_first_and_abbreviates_types() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "wait_ms": { "type": "integer" },
+                "action": { "type": "string", "enum": ["click", "drag"] },
+                "coords": { "type": "array", "items": { "type": "number" } },
+                "path": { "type": "string" }
+            },
+            "required": ["action", "path"]
+        });
+        let sig = format_compact_signature(&schema);
+        assert_eq!(
+            sig,
+            "action: \"click\"|\"drag\", path: string, coords?: num[], wait_ms?: int"
+        );
+    }
+
+    #[test]
+    fn format_mcp_tool_result_summarizes_image_blocks_without_dumping_base64() {
+        let val = json!({
+            "content": [
+                { "type": "text", "text": "ok" },
+                { "type": "image", "mimeType": "image/png", "data": "AAAA" }
+            ]
+        });
+        let formatted = format_mcp_tool_result(&val);
+        assert!(formatted.contains("ok"));
+        assert!(formatted.contains("[image: image/png, 4 base64 chars]"));
+        assert!(!formatted.contains("AAAA"));
+    }
 }

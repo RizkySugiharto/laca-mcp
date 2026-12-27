@@ -30,4 +30,4 @@ Complete user, operator, and maintainer documentation for **LACA** (`local-agent
 | [RepoMap, Hybrid RAG & Skills](rag-repomap-skills.md) | Explanation | Native Tree-sitter AST, IDF PageRank, Okapi BM25 + dense RRF, global + dynamic per-CWD `SKILL.md`, RTK compaction |
 | [Security Model](security-model.md) | Explanation | Threat model over public HTTPS, OAuth + PIN + redirect allowlist, loopback isolation, `PathGuard`, broad-root guard |
 | [Reverse-Engineering Findings](reverse-engineering.md) | Evidence Record | Empirical findings from Gemini Web, OpenClaude v0.38.0, Antigravity CLI, and 9Router v0.5.128 that shaped `laca` |
-| [Architecture Decision Records](adr/README.md) | ADR Log | 12 numbered ADRs (`ADR-0001` through `ADR-0012`) recording every major architectural decision and trade-off |
+| [Architecture Decision Records](adr/README.md) | ADR Log | 15 numbered ADRs (`ADR-0001` through `ADR-0015`) recording every major architectural decision and trade-off |

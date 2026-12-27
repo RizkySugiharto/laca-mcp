@@ -11,7 +11,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Notify;
+
+/// Maximum serialized UTF-8 byte length stored per request/response event payload.
+pub const EVENT_PAYLOAD_MAX_BYTES: usize = 64 * 1024;
+const EVENT_BUFFER_CAP: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadRecord {
@@ -71,6 +76,7 @@ pub enum TaskKind {
     Monitor,
     Agent,
     Mcp,
+    Script,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -419,13 +425,77 @@ pub struct TunnelStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEventPayload {
+    pub data: serde_json::Value,
+    pub original_bytes: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AuditEventDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<AuditEventPayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<AuditEventPayload>,
+}
+
+impl AuditEventPayload {
+    pub fn from_json(value: serde_json::Value) -> Self {
+        let serialized = serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string());
+        let original_bytes = serialized.len();
+        if original_bytes <= EVENT_PAYLOAD_MAX_BYTES {
+            return Self {
+                data: value,
+                original_bytes,
+                truncated: false,
+            };
+        }
+        let mut end = EVENT_PAYLOAD_MAX_BYTES;
+        while end > 0 && !serialized.is_char_boundary(end) {
+            end -= 1;
+        }
+        let preview = serialized[..end].to_string();
+        Self {
+            data: serde_json::json!({
+                "_truncated": true,
+                "original_bytes": original_bytes,
+                "shown_bytes": end,
+                "preview": preview,
+            }),
+            original_bytes,
+            truncated: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
+    pub id: u64,
     pub timestamp: DateTime<Utc>,
     pub kind: String,
     pub summary: String,
     pub client_ua: Option<String>,
     pub latency_ms: Option<u64>,
     pub is_error: bool,
+    pub has_detail: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredAuditEvent {
+    pub summary: AuditEvent,
+    pub detail: Option<AuditEventDetail>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CallBudgetState {
+    pub count: usize,
+    pub last_call: std::time::Instant,
 }
 
 pub struct AppState {
@@ -440,7 +510,9 @@ pub struct AppState {
     pub sessions: RwLock<HashMap<String, SessionState>>,
     pub bg_tasks: Arc<BackgroundTaskManager>,
     pub tunnel_status: RwLock<TunnelStatus>,
-    pub events: RwLock<VecDeque<AuditEvent>>,
+    pub events: RwLock<VecDeque<StoredAuditEvent>>,
+    next_event_id: AtomicU64,
+    call_budgets: RwLock<HashMap<String, CallBudgetState>>,
     pub logs: Arc<LogBuffer>,
     pub started_at: DateTime<Utc>,
 }
@@ -522,10 +594,118 @@ impl AppState {
             sessions: RwLock::new(sessions),
             bg_tasks: Arc::new(BackgroundTaskManager::new()),
             tunnel_status: RwLock::new(initial_tunnel),
-            events: RwLock::new(VecDeque::with_capacity(200)),
+            events: RwLock::new(VecDeque::with_capacity(EVENT_BUFFER_CAP)),
+            next_event_id: AtomicU64::new(1),
+            call_budgets: RwLock::new(HashMap::new()),
             logs: global_log_buffer(),
             started_at: Utc::now(),
         }))
+    }
+
+    /// Increment the rolling per-client web prompt tool-call counter (disabled on `stdio-*`
+    /// or when `server.estimated_web_call_limit == 0`). Resets automatically after
+    /// `server.budget_idle_reset_secs` of inactivity between user prompts.
+    pub fn record_web_tool_call(&self, session_id: &str) -> Option<usize> {
+        if session_id.starts_with("stdio-") {
+            return None;
+        }
+        let (limit, reset_secs) = {
+            let cfg = self.config.read();
+            (
+                cfg.server.estimated_web_call_limit,
+                cfg.server.budget_idle_reset_secs.max(10),
+            )
+        };
+        if limit == 0 {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let mut map = self.call_budgets.write();
+        let entry = map
+            .entry(session_id.to_string())
+            .or_insert(CallBudgetState {
+                count: 0,
+                last_call: now,
+            });
+        if now.duration_since(entry.last_call) >= std::time::Duration::from_secs(reset_secs) {
+            entry.count = 0;
+        }
+        entry.count += 1;
+        entry.last_call = now;
+        Some(entry.count)
+    }
+
+    /// Read the active non-expired rolling web prompt tool-call count for `session_id`.
+    pub fn current_web_tool_call_count(&self, session_id: &str) -> usize {
+        if session_id.starts_with("stdio-") {
+            return 0;
+        }
+        let (limit, reset_secs) = {
+            let cfg = self.config.read();
+            (
+                cfg.server.estimated_web_call_limit,
+                cfg.server.budget_idle_reset_secs.max(10),
+            )
+        };
+        if limit == 0 {
+            return 0;
+        }
+        let map = self.call_budgets.read();
+        let Some(entry) = map.get(session_id) else {
+            return 0;
+        };
+        if entry.last_call.elapsed() >= std::time::Duration::from_secs(reset_secs) {
+            return 0;
+        }
+        entry.count
+    }
+
+    /// Record a background-promoted task completion/failure event in the dashboard Events tab
+    /// and optionally fire a non-blocking native OS desktop notification.
+    pub fn notify_background_task_completion(
+        &self,
+        task_id: &str,
+        kind_label: &str,
+        description: &str,
+        succeeded: bool,
+        result_preview: &str,
+    ) {
+        let kind = if succeeded {
+            "task.completed"
+        } else {
+            "task.failed"
+        };
+        let status_word = if succeeded { "completed" } else { "failed" };
+        let short_desc: String = description.chars().take(100).collect();
+        self.record_event_with_detail(
+            kind,
+            format!("{kind_label} {task_id} {status_word}: {short_desc}"),
+            None,
+            None,
+            !succeeded,
+            Some(AuditEventDetail {
+                method: Some(format!("background.{kind_label}")),
+                tool_name: Some(kind_label.to_string()),
+                session_id: None,
+                request: Some(AuditEventPayload::from_json(serde_json::json!({
+                    "task_id": task_id,
+                    "description": description,
+                }))),
+                response: Some(AuditEventPayload::from_json(serde_json::json!({
+                    "status": status_word,
+                    "preview": result_preview.chars().take(4_000).collect::<String>(),
+                }))),
+            }),
+        );
+
+        let should_notify = self.config.read().agent.notify_on_complete
+            && std::env::var("LACA_NO_DESKTOP_NOTIFY").is_err();
+        if !should_notify {
+            return;
+        }
+        let title = format!("LACA {kind_label} {status_word}");
+        let body = format!("{task_id}: {short_desc}");
+        spawn_os_desktop_notification(title, body);
     }
 
     pub fn snap_cwd_to_allowed(&self, cwd: PathBuf) -> PathBuf {
@@ -720,22 +900,52 @@ impl AppState {
         latency_ms: Option<u64>,
         is_error: bool,
     ) {
+        self.record_event_with_detail(kind, summary, client_ua, latency_ms, is_error, None);
+    }
+
+    pub fn record_event_with_detail(
+        &self,
+        kind: &str,
+        summary: impl Into<String>,
+        client_ua: Option<String>,
+        latency_ms: Option<u64>,
+        is_error: bool,
+        detail: Option<AuditEventDetail>,
+    ) -> u64 {
+        let id = self.next_event_id.fetch_add(1, Ordering::Relaxed);
+        let has_detail = detail.is_some();
+        let entry = StoredAuditEvent {
+            summary: AuditEvent {
+                id,
+                timestamp: Utc::now(),
+                kind: kind.to_string(),
+                summary: summary.into(),
+                client_ua,
+                latency_ms,
+                is_error,
+                has_detail,
+            },
+            detail,
+        };
         let mut ev = self.events.write();
-        if ev.len() >= 200 {
+        if ev.len() >= EVENT_BUFFER_CAP {
             ev.pop_front();
         }
-        ev.push_back(AuditEvent {
-            timestamp: Utc::now(),
-            kind: kind.to_string(),
-            summary: summary.into(),
-            client_ua,
-            latency_ms,
-            is_error,
-        });
+        ev.push_back(entry);
+        id
     }
 
     pub fn recent_events(&self) -> Vec<AuditEvent> {
-        self.events.read().iter().rev().cloned().collect()
+        self.events.read().iter().rev().map(|e| e.summary.clone()).collect()
+    }
+
+    pub fn event_detail(&self, id: u64) -> Option<(AuditEvent, Option<AuditEventDetail>)> {
+        self.events
+            .read()
+            .iter()
+            .rev()
+            .find(|e| e.summary.id == id)
+            .map(|e| (e.summary.clone(), e.detail.clone()))
     }
 
     pub fn log(&self, level: &str, source: &str, message: impl Into<String>) {
@@ -780,6 +990,82 @@ fn load_persisted_sessions(data_dir: &Path) -> HashMap<String, PersistedSession>
         .unwrap_or_default()
 }
 
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn build_windows_toast_args(title: &str, body: &str) -> Vec<String> {
+    let t = xml_escape(title);
+    let b = xml_escape(body);
+    let script = format!(
+        "$ErrorActionPreference='SilentlyContinue'; \
+         [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+         [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
+         $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+         $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{t}</text><text id=\"2\">{b}</text></binding></visual></toast>'); \
+         $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('LACA MCP').Show($toast);"
+    );
+    // Never pass `-WindowStyle Hidden`: on Windows, PowerShell calls ShowWindow(GetConsoleWindow(), SW_HIDE)
+    // which would hide the parent cmd.exe window if any console were inherited. Use CREATE_NO_WINDOW instead.
+    vec![
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-Command".to_string(),
+        script,
+    ]
+}
+
+/// Best-effort non-blocking native OS notification when a background-promoted continuous task ends.
+fn spawn_os_desktop_notification(title: String, body: String) {
+    if cfg!(test) {
+        return;
+    }
+    std::thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let args = build_windows_toast_args(&title, &body);
+            let _ = std::process::Command::new("powershell")
+                .args(&args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let t = title.replace('"', "\\\"");
+            let b = body.replace('"', "\\\"");
+            let _ = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    &format!("display notification \"{b}\" with title \"{t}\""),
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = std::process::Command::new("notify-send")
+                .args([&title, &body])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,5 +1102,73 @@ mod tests {
         let (entries, latest) = buf.query(0, 10);
         assert!(entries.is_empty());
         assert_eq!(latest, 0);
+    }
+
+    #[test]
+    fn event_payload_truncates_utf8_safely_at_64kb() {
+        let big = "é".repeat(40_000); // 80 KB in UTF-8
+        let payload = AuditEventPayload::from_json(serde_json::json!({ "text": big }));
+        assert!(payload.truncated);
+        assert!(payload.original_bytes > EVENT_PAYLOAD_MAX_BYTES);
+        assert_eq!(payload.data["_truncated"], true);
+        assert!(
+            payload.data["preview"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= EVENT_PAYLOAD_MAX_BYTES
+        );
+
+        let small = AuditEventPayload::from_json(serde_json::json!({ "ok": true }));
+        assert!(!small.truncated);
+        assert_eq!(small.data, serde_json::json!({ "ok": true }));
+    }
+
+    #[test]
+    fn event_detail_lazy_lookup_and_ring_eviction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::build(tmp.path().to_path_buf(), AppConfig::default()).unwrap();
+        let first_id = state.record_event_with_detail(
+            "mcp.tools/call",
+            "Read ok",
+            None,
+            Some(12),
+            false,
+            Some(AuditEventDetail {
+                method: Some("tools/call".into()),
+                tool_name: Some("Read".into()),
+                session_id: Some("s1".into()),
+                request: Some(AuditEventPayload::from_json(serde_json::json!({"path": "a.rs"}))),
+                response: Some(AuditEventPayload::from_json(serde_json::json!({"text": "fn main() {}"}))),
+            }),
+        );
+        for i in 0..EVENT_BUFFER_CAP {
+            state.record_event("test", format!("evt {i}"), None, None, false);
+        }
+        assert!(state.event_detail(first_id).is_none(), "evicted event must return None");
+        let last = state.recent_events()[0].clone();
+        assert!(!last.has_detail);
+        assert_eq!(state.recent_events().len(), EVENT_BUFFER_CAP);
+    }
+
+    #[test]
+    fn web_call_budget_tracks_http_and_skips_stdio() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::build(tmp.path().to_path_buf(), AppConfig::default()).unwrap();
+        assert_eq!(state.record_web_tool_call("stdio-abc"), None);
+        assert_eq!(state.current_web_tool_call_count("stdio-abc"), 0);
+
+        assert_eq!(state.record_web_tool_call("client:gem"), Some(1));
+        assert_eq!(state.record_web_tool_call("client:gem"), Some(2));
+        assert_eq!(state.current_web_tool_call_count("client:gem"), 2);
+        assert_eq!(xml_escape("a<b>&\"c'"), "a&lt;b&gt;&amp;&quot;c&apos;");
+
+        let toast_args = build_windows_toast_args("LACA Agent completed", "agent-123: done");
+        assert!(
+            !toast_args
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("-WindowStyle") || a.eq_ignore_ascii_case("Hidden")),
+            "toast args must never pass -WindowStyle Hidden (would SW_HIDE parent cmd.exe)"
+        );
     }
 }

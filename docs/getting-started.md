@@ -1,6 +1,6 @@
 # Getting Started
 
-Install `laca` as a single standalone binary (no Rust toolchain required), complete the 3-step interactive setup wizard, and verify your local MCP endpoint.
+Install `laca` as a single standalone binary (no Rust toolchain required), complete the interactive setup wizard, and verify your local MCP endpoint.
 
 ---
 
@@ -55,7 +55,7 @@ cargo build --release
 laca setup
 ```
 
-The wizard uses **arrow keys (`↑` / `↓`) + `Enter`** (or `Esc` to cancel) and asks **only three questions** — no workspace path configuration is required because `laca` can access any directory on your machine:
+The wizard uses **arrow keys (`↑` / `↓`), `Space`, and `Enter`** (or `Esc` to cancel) and walks through **five quick steps** with no workspace path configuration required because `laca` can access any directory on your machine:
 
 1. **Select tunnel provider**
    - `Tailscale Funnel` *(Recommended)* — stable `*.ts.net` HTTPS URL, auto-installs Tailscale via your OS package manager (`winget`/`choco`/`scoop`, `brew`, or official Linux installer) with rootless fallback if needed.
@@ -64,15 +64,22 @@ The wizard uses **arrow keys (`↑` / `↓`) + `Enter`** (or `Esc` to cancel) an
 2. **Relax Gemini Web confirmation popups?**
    - `No` *(Recommended)* — Gemini Web shows confirmation cards before file edits and shell commands.
    - `Yes` — sets `security.trust_annotations = true` to reduce confirmation cards on trusted personal machines.
-3. **Start server & tunnel now?**
+3. **Verify minimal script runtimes (`Node.js >= 20`, `Python >= 3.10`)**
+   - Checks whether supported minimal versions of Node.js (`>= 20`) and Python (`>= 3.10`) exist on `PATH` for `McpScript` Code Mode and Node-based downstream MCPs.
+   - If either runtime is missing, shows the exact OS package-manager command (`winget`/`choco`/`scoop`/`brew`/`apt-get`/`dnf`/`pacman`) and prompts for confirmation before installing (auto-approved with `-y`).
+4. **Select recommended MCP servers** *(optional MultiSelect: `↑`/`↓` move, `Space` select, `Enter` submit, `Esc` skip)*
+   - Offers curated downstream MCP plugins (including `computer-use` from `https://github.com/zavora-ai/computer-use-mcp` for desktop GUI automation, screenshots, OCR, and input control).
+   - Checks OS and session prerequisites (such as Node.js >= 20 and Linux X11/Wayland tools), prompts for confirmation before running package-manager installs, optionally pre-caches the npm package for fast startup, and saves selections under `[downstream_mcp.servers.<id>]` in `config.toml`.
+   - Revisit recommendations anytime with `laca recommend` (or `laca recommend --list`).
+5. **Start server & tunnel now?**
    - `Yes` *(Recommended)* — starts the HTTP server, opens the loopback dashboard at `http://127.0.0.1:3789/`, and launches the selected tunnel.
    - `No` — saves `config.toml` and exits; run `laca start` later.
 
 > **Non-interactive / scripted setup**:
 > ```sh
-> laca setup --non-interactive --tunnel tailscale --no-start
+> laca setup --non-interactive --tunnel tailscale --recommend computer-use --yes --no-start
 > ```
-> Add `--trust-annotations` to relax Gemini Web confirmations in non-interactive mode.
+> Omit `--recommend` to skip optional MCP servers, or add `--trust-annotations` to relax Gemini Web confirmations.
 
 ---
 
@@ -112,7 +119,7 @@ Expected response:
 {
   "status": "ok",
   "name": "laca-local-coding",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "protocol": "2025-11-25",
   "tunnel_state": "running",
   "skills": 269

@@ -13,6 +13,7 @@ pub struct AppConfig {
     pub agent: AgentConfig,
     pub rag: RagConfig,
     pub shell: ShellConfig,
+    pub script: ScriptConfig,
     pub downstream_mcp: DownstreamMcpConfig,
     pub update: UpdateConfig,
 }
@@ -43,6 +44,14 @@ pub struct ServerConfig {
     pub server_name: String,
     /// Require OAuth 2.1 Bearer token on /mcp (strongly recommended when tunneled)
     pub require_oauth: bool,
+    /// Estimated remote web client tool-call ceiling per prompt (default 10; 0 disables budget telemetry)
+    pub estimated_web_call_limit: usize,
+    /// Rolling HTTP call count at which laca appends a soft consolidation nudge (default 5)
+    pub budget_warn_at: usize,
+    /// Rolling HTTP call count at which Monitor tells web clients to stop polling and hand off task_id (default 8)
+    pub budget_handoff_at: usize,
+    /// Idle gap in seconds between web tool calls after which the rolling prompt counter resets (default 90)
+    pub budget_idle_reset_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,10 +115,20 @@ pub struct AgentConfig {
     pub default_model: String,
     /// Fast/cheap model ID for read-only Explore subagents (optional)
     pub fast_model: Option<String>,
-    /// Default max turns per subagent loop
+    /// Default max turns per subagent loop (default 40; 0 = unlimited continuous loop)
     pub max_turns: usize,
     /// Foreground sync budget before returning async agent_id handle (beats Gemini Web 60s timeout)
     pub sync_wait_ms: u64,
+    /// CLI subagent timeout in seconds (default 0 = unlimited; passed to agy `--print-timeout`)
+    pub cli_timeout_secs: u64,
+    /// Allow headless general-purpose CLI subagents to bypass interactive permission prompts
+    /// (also enabled automatically when `security.trust_annotations = true`)
+    pub cli_bypass_permissions: bool,
+    /// Forward downstream MCP screenshot images as multimodal vision blocks in HTTP Agent loops
+    /// (with automatic text-only fallback if the model rejects images)
+    pub vision_enabled: bool,
+    /// Send a native OS desktop notification when a background-promoted Agent or McpScript job finishes
+    pub notify_on_complete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +151,19 @@ pub struct ShellConfig {
     pub foreground_timeout_ms: u64,
     /// Max inline characters returned before RTK compaction & spillover
     pub max_inline_chars: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScriptConfig {
+    /// Default wall-clock budget for McpScript runs in seconds (default 1800 = 30m; 0 = unlimited).
+    pub default_timeout_secs: u64,
+    /// Default idle/no-activity watchdog timeout in seconds (default 300 = 5m; 0 = disabled).
+    pub default_idle_timeout_secs: u64,
+    /// Foreground wait budget before auto-promoting to Monitor `script-<id>` (default 45000, max 48000).
+    pub sync_wait_ms: u64,
+    /// Maximum bounded nesting depth across McpScript and Agent invocations (default 2).
+    pub max_nesting_depth: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +219,7 @@ impl Default for AppConfig {
             agent: AgentConfig::default(),
             rag: RagConfig::default(),
             shell: ShellConfig::default(),
+            script: ScriptConfig::default(),
             downstream_mcp: DownstreamMcpConfig::default(),
             update: UpdateConfig::default(),
         }
@@ -201,6 +234,10 @@ impl Default for ServerConfig {
             public_base_url: None,
             server_name: "laca-local-coding".to_string(),
             require_oauth: true,
+            estimated_web_call_limit: 10,
+            budget_warn_at: 5,
+            budget_handoff_at: 8,
+            budget_idle_reset_secs: 90,
         }
     }
 }
@@ -249,8 +286,12 @@ impl Default for AgentConfig {
             api_key: None,
             default_model: "auto".to_string(),
             fast_model: None,
-            max_turns: 16,
+            max_turns: 40,
             sync_wait_ms: 44_000,
+            cli_timeout_secs: 0,
+            cli_bypass_permissions: false,
+            vision_enabled: true,
+            notify_on_complete: true,
         }
     }
 }
@@ -272,6 +313,17 @@ impl Default for ShellConfig {
             default_shell: "auto".to_string(),
             foreground_timeout_ms: 45_000,
             max_inline_chars: 18_000,
+        }
+    }
+}
+
+impl Default for ScriptConfig {
+    fn default() -> Self {
+        Self {
+            default_timeout_secs: 1800,
+            default_idle_timeout_secs: 300,
+            sync_wait_ms: 45_000,
+            max_nesting_depth: 2,
         }
     }
 }

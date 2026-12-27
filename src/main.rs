@@ -80,7 +80,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Interactive setup wizard (select tunnel provider & Gemini Web confirmation mode)
+    /// Interactive setup wizard (tunnel provider, confirmations, & recommended MCPs)
     Setup {
         /// Skip interactive prompts and apply CLI flags/defaults
         #[arg(long)]
@@ -91,9 +91,30 @@ enum Commands {
         /// Relax Gemini Web confirmation popups (used with --non-interactive)
         #[arg(long)]
         trust_annotations: bool,
+        /// Recommended MCP ID(s) to install (repeatable or comma-separated; use 'all' for all)
+        #[arg(long = "recommend")]
+        recommend: Vec<String>,
+        /// Auto-confirm missing dependency installation and npm pre-caching
+        #[arg(long, short = 'y')]
+        yes: bool,
         /// Save configuration and exit without starting the server
         #[arg(long)]
         no_start: bool,
+    },
+    /// Browse, install, or manage recommended downstream MCP servers
+    Recommend {
+        /// List available recommended MCP servers and prerequisite status without modifying config
+        #[arg(long)]
+        list: bool,
+        /// Recommended MCP ID(s) to install (repeatable or comma-separated; use 'all' for all)
+        #[arg(long = "install", alias = "recommend")]
+        install: Vec<String>,
+        /// Auto-confirm dependency installation and npm package pre-caching
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Skip interactive prompts (use with --install or --list)
+        #[arg(long)]
+        non_interactive: bool,
     },
     /// Start the MCP Streamable HTTP server + built-in tunnel + loopback dashboard
     Start {
@@ -194,8 +215,27 @@ async fn main() -> Result<()> {
             non_interactive,
             tunnel,
             trust_annotations,
+            recommend,
+            yes,
             no_start,
-        } => run_setup_wizard(data_dir, non_interactive, tunnel, trust_annotations, no_start).await,
+        } => {
+            run_setup_wizard(
+                data_dir,
+                non_interactive,
+                tunnel,
+                trust_annotations,
+                recommend,
+                yes,
+                no_start,
+            )
+            .await
+        }
+        Commands::Recommend {
+            list,
+            install,
+            yes,
+            non_interactive,
+        } => run_recommend_command(data_dir, list, install, yes, non_interactive).await,
         Commands::Start {
             port,
             tunnel,
@@ -359,11 +399,81 @@ async fn main() -> Result<()> {
     }
 }
 
+async fn run_recommend_command(
+    data_dir: PathBuf,
+    list: bool,
+    install: Vec<String>,
+    yes: bool,
+    non_interactive: bool,
+) -> Result<()> {
+    let mut cfg = AppConfig::load_or_default(&data_dir)?;
+    if list {
+        laca::recommendations::print_recommendations_list(&cfg);
+        return Ok(());
+    }
+    let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let interactive = !non_interactive && is_tty;
+
+    if !interactive && install.is_empty() {
+        laca::recommendations::print_recommendations_list(&cfg);
+        println!(
+            "\nTip: run `laca recommend` in an interactive terminal or pass `--install <id>`."
+        );
+        return Ok(());
+    }
+
+    println!(
+        "\n{}",
+        style("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━").dim()
+    );
+    println!(
+        "  {} {}",
+        style("LACA").bold().cyan(),
+        style("— Recommended Downstream MCP Servers").bold()
+    );
+    println!(
+        "  {}",
+        style("Use ↑/↓ to move  |  Space to select  |  Enter to submit  |  Esc to cancel").dim()
+    );
+    println!(
+        "{}\n",
+        style("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━").dim()
+    );
+
+    let outcome = laca::recommendations::run_recommendations_flow(
+        &mut cfg,
+        laca::recommendations::RecommendOptions {
+            interactive,
+            auto_yes: yes,
+            selected_ids: install,
+        },
+    )
+    .await?;
+
+    if outcome.changed {
+        cfg.save(&data_dir)?;
+        println!(
+            "\n  {} Saved updated MCP recommendations to {}",
+            style("✔").green().bold(),
+            laca::config::config_path(&data_dir).display()
+        );
+        println!(
+            "  {} Restart `laca start` (or click Refresh MCPs in the dashboard) to load changes.\n",
+            style("•").dim()
+        );
+    } else {
+        println!("\n  {} No changes made to config.toml.\n", style("•").dim());
+    }
+    Ok(())
+}
+
 async fn run_setup_wizard(
     data_dir: PathBuf,
     non_interactive: bool,
     cli_tunnel: String,
     cli_trust_annotations: bool,
+    cli_recommend: Vec<String>,
+    cli_yes: bool,
     no_start: bool,
 ) -> Result<()> {
     let mut cfg = AppConfig::load_or_default(&data_dir)?;
@@ -381,17 +491,32 @@ async fn run_setup_wizard(
     );
     println!(
         "  {}",
-        style("Filesystem access: any local directory  |  Use ↑/↓ + Enter to choose").dim()
+        style("Filesystem access: any local directory  |  Use ↑/↓, Space & Enter to choose").dim()
     );
     println!(
         "{}\n",
         style("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━").dim()
     );
 
-    let start_now = if non_interactive || !is_tty {
+    let (start_now, rec_outcome, runtime_outcome) = if non_interactive || !is_tty {
         cfg.tunnel.provider = normalize_tunnel_provider(&cli_tunnel);
         cfg.security.trust_annotations = cli_trust_annotations;
-        !no_start
+        let runtime_outcome =
+            laca::recommendations::ensure_script_runtimes_for_setup(false, cli_yes).await?;
+        let rec_outcome = if !cli_recommend.is_empty() {
+            laca::recommendations::run_recommendations_flow(
+                &mut cfg,
+                laca::recommendations::RecommendOptions {
+                    interactive: false,
+                    auto_yes: cli_yes,
+                    selected_ids: cli_recommend,
+                },
+            )
+            .await?
+        } else {
+            laca::recommendations::RecommendOutcome::default()
+        };
+        (!no_start, rec_outcome, runtime_outcome)
     } else {
         let theme = ColorfulTheme::default();
 
@@ -462,8 +587,26 @@ async fn run_setup_wizard(
         };
         cfg.security.trust_annotations = confirm_idx == 1;
 
-        // 3. Start server & tunnel now? selection
-        if no_start {
+        // 3. Check & optionally auto-install minimal script runtimes (Node.js >= 20, Python >= 3.10)
+        println!();
+        let runtime_outcome =
+            laca::recommendations::ensure_script_runtimes_for_setup(true, cli_yes).await?;
+
+        // 4. Recommended downstream MCP servers (MultiSelect: ↑/↓ move, Space select, Enter submit)
+        println!();
+        let rec_outcome = laca::recommendations::run_recommendations_flow(
+            &mut cfg,
+            laca::recommendations::RecommendOptions {
+                interactive: true,
+                auto_yes: cli_yes,
+                selected_ids: cli_recommend,
+            },
+        )
+        .await?;
+        println!();
+
+        // 5. Start server & tunnel now? selection
+        let start_choice = if no_start {
             false
         } else {
             let start_options = [
@@ -480,7 +623,8 @@ async fn run_setup_wizard(
                 return Ok(());
             };
             start_idx == 0
-        }
+        };
+        (start_choice, rec_outcome, runtime_outcome)
     };
 
     cfg.save(&data_dir)?;
@@ -510,6 +654,34 @@ async fn run_setup_wizard(
         style("•").dim(),
         style("any directory (full local access)").bold()
     );
+    println!(
+        "  {} Script runtimes:   Node.js={}  Python={}",
+        style("•").dim(),
+        if runtime_outcome.node_ok {
+            style("ready").green().bold()
+        } else {
+            style("missing").yellow()
+        },
+        if runtime_outcome.python_ok {
+            style("ready").green().bold()
+        } else {
+            style("missing").yellow()
+        }
+    );
+    if !rec_outcome.added_or_updated.is_empty() {
+        println!(
+            "  {} Recommended MCPs:  {}",
+            style("•").dim(),
+            style(rec_outcome.added_or_updated.join(", ")).green().bold()
+        );
+    }
+    if !rec_outcome.removed.is_empty() {
+        println!(
+            "  {} Removed MCPs:      {}",
+            style("•").dim(),
+            style(rec_outcome.removed.join(", ")).yellow()
+        );
+    }
     if prev_trust != cfg.security.trust_annotations {
         println!(
             "\n  {} If already linked in Gemini Web, click {} in https://gemini.google.com/devmode so the updated tool annotations take effect.",

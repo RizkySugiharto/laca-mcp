@@ -53,7 +53,7 @@ flowchart LR
 
 ```text
 src/
-├── main.rs               # Clap CLI, 3-step arrow-key setup wizard, HTTP/stdio entrypoints
+├── main.rs               # Clap CLI, 4-step arrow-key setup wizard, laca recommend, HTTP/stdio entrypoints
 ├── lib.rs                # Library module exports (reused by tests/e2e_mcp.rs)
 ├── config.rs             # AppConfig TOML schema, defaults, default_session_cwd(), secret resolution
 ├── state.rs              # AppState, SessionState, ReadRecord, UndoSnapshot, BackgroundTaskManager
@@ -68,11 +68,17 @@ src/
 │   ├── stdio.rs          # Newline-delimited JSON-RPC stdio transport
 │   ├── instructions.rs   # Builds initialize.instructions injected into Gemini Web's system prompt
 │   └── downstream.rs     # DownstreamMcpHub: imports local MCP configs, lazy stdio/HTTP clients, BM25 search
+├── recommendations/
+│   ├── mod.rs            # Plug-and-play RecommendedMcp trait, registry, MultiSelect & reconciliation flow
+│   ├── deps.rs           # OS/session detection, binary/Node probing, confirmed package-manager installer, npm pre-cache
+│   └── computer_use.rs   # Curated plugin for @zavora-ai/computer-use-mcp (desktop GUI control)
 ├── rag/
 │   ├── mod.rs            # Code-aware Okapi BM25, Reciprocal Rank Fusion (k=60), optional /v1/embeddings
 │   └── repomap.rs        # 8-language Tree-sitter AST tagger, IDF PageRank, mtime+size disk cache
 ├── tools/
-│   ├── mod.rs            # Static 12-tool JSON schemas, safety annotations, tools/call router
+│   ├── mod.rs            # Static 14-tool JSON schemas, safety annotations, tools/call router
+│   ├── batch.rs          # Up to 25-step local/direct-MCP pipeline (auto/parallel/sequential, delay_ms)
+│   ├── mcp_batch.rs      # Up to 100-step external MCP sequential/parallel pipeline with Monitor auto-backgrounding
 │   ├── read.rs           # Line-numbered reads, 45 KiB cap, unchanged-file dedup stub
 │   ├── write.rs          # Atomic temp-rename write, read-before-overwrite check, undo snapshot, secret warn
 │   ├── edit.rs           # Exact + curly-quote replace, LF/CRLF preservation, unified diff, undo snapshot

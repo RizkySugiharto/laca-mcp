@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Mandatory automatic rotation interval for the 6-digit Approval PIN (cannot be disabled).
+pub const PIN_ROTATION_SECS: u64 = 30;
 
 /// Built-in exact OAuth redirect URIs (ChatGPT Web, Claude Web, and Grok Web callbacks).
 const ALLOWED_REDIRECT_EXACT: &[&str] = &[
@@ -87,8 +91,25 @@ pub struct TokenRecord {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PinSnapshot {
+    pub pin: String,
+    pub expires_at: DateTime<Utc>,
+    pub remaining_ms: u64,
+    pub interval_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PinRotationState {
+    secret: [u8; 32],
+    anchor_instant: Instant,
+    anchor_utc: DateTime<Utc>,
+    manual_nonce: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct OAuthDiskState {
+    #[serde(default)]
     setup_pin: String,
     clients: HashMap<String, RegisteredClient>,
     tokens: HashMap<String, TokenRecord>,
@@ -99,6 +120,7 @@ struct OAuthDiskState {
 pub struct OAuthStore {
     path: PathBuf,
     state: RwLock<OAuthDiskState>,
+    pin_state: RwLock<PinRotationState>,
     codes: RwLock<HashMap<String, AuthCodeRecord>>,
 }
 
@@ -113,11 +135,8 @@ impl OAuthStore {
             OAuthDiskState::default()
         };
 
-        if disk.setup_pin.is_empty() {
-            disk.setup_pin = generate_pin();
-        }
         // Ensure a default static client exists for users who prefer manual Client ID/Secret entry,
-        // and backfill new default redirect URIs for existing oauth_state.json files without rotating tokens or PIN.
+        // and backfill new default redirect URIs for existing oauth_state.json files without rotating tokens.
         let static_client = disk
             .clients
             .entry("laca-static-client".to_string())
@@ -135,24 +154,56 @@ impl OAuthStore {
             }
         }
 
+        let mut secret = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut secret);
+        let pin_state = PinRotationState {
+            secret,
+            anchor_instant: Instant::now(),
+            anchor_utc: Utc::now(),
+            manual_nonce: 0,
+        };
+
         let store = Self {
             path,
             state: RwLock::new(disk),
+            pin_state: RwLock::new(pin_state),
             codes: RwLock::new(HashMap::new()),
         };
         store.persist()?;
         Ok(store)
     }
 
+    pub fn pin_snapshot(&self) -> PinSnapshot {
+        let ps = self.pin_state.read();
+        let elapsed = ps.anchor_instant.elapsed();
+        Self::pin_snapshot_at(&ps, elapsed)
+    }
+
+    fn pin_snapshot_at(ps: &PinRotationState, elapsed: std::time::Duration) -> PinSnapshot {
+        let interval = std::time::Duration::from_secs(PIN_ROTATION_SECS);
+        let step = elapsed.as_secs() / PIN_ROTATION_SECS;
+        let window_end_elapsed = interval * (step as u32 + 1);
+        let remaining = window_end_elapsed.saturating_sub(elapsed);
+        let expires_at = ps.anchor_utc + Duration::milliseconds(window_end_elapsed.as_millis() as i64);
+        let pin = derive_rotating_pin(&ps.secret, step, ps.manual_nonce);
+        PinSnapshot {
+            pin,
+            expires_at,
+            remaining_ms: remaining.as_millis() as u64,
+            interval_secs: PIN_ROTATION_SECS,
+        }
+    }
+
     pub fn setup_pin(&self) -> String {
-        self.state.read().setup_pin.clone()
+        self.pin_snapshot().pin
     }
 
     pub fn rotate_pin(&self) -> Result<String> {
-        let new_pin = generate_pin();
-        self.state.write().setup_pin = new_pin.clone();
-        self.persist()?;
-        Ok(new_pin)
+        let mut ps = self.pin_state.write();
+        ps.manual_nonce = ps.manual_nonce.wrapping_add(1);
+        ps.anchor_instant = Instant::now();
+        ps.anchor_utc = Utc::now();
+        Ok(Self::pin_snapshot_at(&ps, std::time::Duration::ZERO).pin)
     }
 
     pub fn static_client_credentials(&self) -> Option<(String, String)> {
@@ -173,6 +224,17 @@ impl OAuthStore {
             .values()
             .filter(|t| t.refresh_expires_at > now)
             .count()
+    }
+
+    pub fn active_token_counts_by_client(&self) -> HashMap<String, usize> {
+        let now = Utc::now();
+        let mut counts = HashMap::new();
+        for tok in self.state.read().tokens.values() {
+            if tok.refresh_expires_at > now {
+                *counts.entry(tok.client_id.clone()).or_insert(0) += 1;
+            }
+        }
+        counts
     }
 
     /// RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`).
@@ -515,6 +577,20 @@ impl OAuthStore {
         Ok(changed)
     }
 
+    pub fn revoke_client_tokens(&self, client_id: &str) -> Result<usize> {
+        let removed = {
+            let mut st = self.state.write();
+            let before = st.tokens.len();
+            st.tokens.retain(|_, v| v.client_id != client_id);
+            before - st.tokens.len()
+        };
+        self.codes.write().retain(|_, c| c.client_id != client_id);
+        if removed > 0 {
+            self.persist()?;
+        }
+        Ok(removed)
+    }
+
     pub fn revoke_all_tokens(&self) -> Result<usize> {
         let mut st = self.state.write();
         let count = st.tokens.len();
@@ -725,10 +801,38 @@ fn random_token(num_bytes: usize) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn generate_pin() -> String {
-    let mut bytes = [0u8; 4];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    let n = u32::from_be_bytes(bytes) % 1_000_000;
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn derive_rotating_pin(secret: &[u8; 32], step: u64, manual_nonce: u64) -> String {
+    let mut msg = [0u8; 16];
+    msg[..8].copy_from_slice(&step.to_be_bytes());
+    msg[8..].copy_from_slice(&manual_nonce.to_be_bytes());
+    let mac = hmac_sha256(secret, &msg);
+    let n = u32::from_be_bytes([mac[0], mac[1], mac[2], mac[3]]) % 1_000_000;
     format!("{n:06}")
 }
 
@@ -935,7 +1039,9 @@ mod tests {
         .unwrap();
 
         let store = OAuthStore::load_or_init(tmp.path()).unwrap();
-        assert_eq!(store.setup_pin(), "654321");
+        let pin = store.setup_pin();
+        assert_eq!(pin.len(), 6);
+        assert!(pin.chars().all(|c| c.is_ascii_digit()));
         assert_eq!(
             store.static_client_credentials(),
             Some(("laca-static-client".into(), "existing-secret-123".into()))
@@ -1065,5 +1171,74 @@ mod tests {
         let meta = OAuthStore::authorization_server_metadata("https://example.ts.net/");
         assert_eq!(meta["issuer"], "https://example.ts.net");
         assert_eq!(meta["authorization_response_iss_parameter_supported"], true);
+    }
+
+    #[test]
+    fn pin_auto_rotates_on_30s_boundary_and_manual_rotate_resets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = OAuthStore::load_or_init(tmp.path()).unwrap();
+
+        let (p0, p1) = {
+            let ps = store.pin_state.read();
+            let s0 = OAuthStore::pin_snapshot_at(&ps, std::time::Duration::from_secs(0));
+            let s0_mid = OAuthStore::pin_snapshot_at(&ps, std::time::Duration::from_secs(29));
+            let s1 = OAuthStore::pin_snapshot_at(&ps, std::time::Duration::from_secs(30));
+            assert_eq!(s0.pin, s0_mid.pin);
+            assert_eq!(s0.interval_secs, PIN_ROTATION_SECS);
+            assert_eq!(s0_mid.remaining_ms, 1000);
+            assert_eq!(s1.remaining_ms, PIN_ROTATION_SECS * 1000);
+            assert_eq!(s1.pin.len(), 6);
+            assert!(s1.pin.chars().all(|c| c.is_ascii_digit()));
+            (s0.pin, s1.pin)
+        };
+        assert_ne!(p0, p1, "PIN should rotate across 30s boundary");
+
+        // Manual rotate bumps nonce and resets the 30s countdown without writing to disk.
+        let disk_before = std::fs::read_to_string(tmp.path().join("oauth_state.json")).unwrap();
+        let rotated = store.rotate_pin().unwrap();
+        let disk_after = std::fs::read_to_string(tmp.path().join("oauth_state.json")).unwrap();
+        assert_eq!(disk_before, disk_after, "PIN rotation must not write to disk");
+        assert_ne!(rotated, p0);
+        let snap = store.pin_snapshot();
+        assert_eq!(snap.pin, rotated);
+        assert!(snap.remaining_ms > (PIN_ROTATION_SECS - 2) * 1000);
+        assert!(snap.remaining_ms <= PIN_ROTATION_SECS * 1000);
+
+        // Strict cutoff: previous PIN must be rejected immediately after rotation.
+        let err = store.approve_and_issue_code(
+            &p0,
+            "laca-static-client",
+            "https://oauth-redirect.googleusercontent.com/r/test-proj",
+            None,
+            None,
+            Some("mcp".into()),
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn revoke_client_tokens_and_counts_are_scoped_per_client() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = OAuthStore::load_or_init(tmp.path()).unwrap();
+
+        let t1 = store.mint_local_token("client-a").unwrap();
+        let t2 = store.mint_local_token("client-a").unwrap();
+        let t3 = store.mint_local_token("client-b").unwrap();
+
+        let counts = store.active_token_counts_by_client();
+        assert_eq!(counts.get("client-a").copied(), Some(2));
+        assert_eq!(counts.get("client-b").copied(), Some(1));
+
+        let removed = store.revoke_client_tokens("client-a").unwrap();
+        assert_eq!(removed, 2);
+        assert!(!store.verify_bearer(&t1));
+        assert!(!store.verify_bearer(&t2));
+        assert!(store.verify_bearer(&t3));
+
+        let counts_after = store.active_token_counts_by_client();
+        assert_eq!(counts_after.get("client-a").copied().unwrap_or(0), 0);
+        assert_eq!(counts_after.get("client-b").copied(), Some(1));
+
+        assert_eq!(store.revoke_client_tokens("client-a").unwrap(), 0);
     }
 }
