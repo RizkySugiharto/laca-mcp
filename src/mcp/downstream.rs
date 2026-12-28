@@ -1034,6 +1034,25 @@ impl DownstreamMcpHub {
         self.cached_instructions.read().get(server_name).cloned()
     }
 
+    pub fn cached_server_tools(&self, server_name: &str) -> Vec<DownstreamToolInfo> {
+        let mut tools = self
+            .cached_tools
+            .read()
+            .get(server_name)
+            .cloned()
+            .unwrap_or_default();
+        tools.sort_by(|a, b| a.tool_name.cmp(&b.tool_name));
+        tools
+    }
+
+    pub fn all_cached_tools(&self) -> HashMap<String, Vec<DownstreamToolInfo>> {
+        let mut map = self.cached_tools.read().clone();
+        for tools in map.values_mut() {
+            tools.sort_by(|a, b| a.tool_name.cmp(&b.tool_name));
+        }
+        map
+    }
+
     pub fn server_statuses(&self) -> Vec<DownstreamServerStatus> {
         let conns = self.connections.read();
         let disabled = self.disabled_servers.read();

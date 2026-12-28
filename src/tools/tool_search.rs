@@ -44,6 +44,10 @@ struct DeferredBuiltin {
     name: &'static str,
     description: &'static str,
     schema_hint: &'static str,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
 }
 
 const DEFERRED_BUILTINS: &[DeferredBuiltin] = &[
@@ -51,23 +55,120 @@ const DEFERRED_BUILTINS: &[DeferredBuiltin] = &[
         name: "builtin__git_status",
         description: "Show concise `git status --short --branch` and recent commits for the active directory (or optional `cwd`).",
         schema_hint: "{ \"cwd\"?: string }",
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
     },
     DeferredBuiltin {
         name: "builtin__git_diff",
         description: "Show `git diff` (staged or unstaged) with optional path/cwd filter, automatically compacted.",
         schema_hint: "{ \"cwd\"?: string, \"staged\"?: bool, \"path\"?: string, \"stat_only\"?: bool }",
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
     },
     DeferredBuiltin {
         name: "builtin__file_undo",
         description: "Revert the most recent Edit or Write performed in this session using its saved undo snapshot.",
         schema_hint: "{}",
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
     },
     DeferredBuiltin {
         name: "builtin__web_fetch",
         description: "Fetch a public HTTP(S) documentation or API URL and return a clean text excerpt.",
         schema_hint: "{ \"url\": string, \"max_chars\"?: integer }",
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: true,
     },
 ];
+
+/// Returns full JSON tool definitions for all deferred `builtin__*` utilities behind `ToolSearch`.
+pub fn deferred_builtin_definitions(trust_annotations: bool) -> Vec<Value> {
+    DEFERRED_BUILTINS
+        .iter()
+        .map(|b| {
+            let input_schema = match b.name {
+                "builtin__git_status" => json!({
+                    "type": "object",
+                    "properties": {
+                        "cwd": {
+                            "type": "string",
+                            "description": "Optional directory path to inspect (defaults to active session CWD)."
+                        }
+                    },
+                    "additionalProperties": false
+                }),
+                "builtin__git_diff" => json!({
+                    "type": "object",
+                    "properties": {
+                        "cwd": {
+                            "type": "string",
+                            "description": "Optional directory path to inspect (defaults to active session CWD)."
+                        },
+                        "staged": {
+                            "type": "boolean",
+                            "description": "Show staged changes (--cached) instead of unstaged working tree diff.",
+                            "default": false
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "Optional file or directory path filter passed after '--'."
+                        },
+                        "stat_only": {
+                            "type": "boolean",
+                            "description": "Return diffstat summary only (--stat).",
+                            "default": false
+                        }
+                    },
+                    "additionalProperties": false
+                }),
+                "builtin__file_undo" => json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+                "builtin__web_fetch" => json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "Public HTTP or HTTPS URL to fetch."
+                        },
+                        "max_chars": {
+                            "type": "integer",
+                            "description": "Maximum characters kept inline before spillover.",
+                            "default": 14000,
+                            "minimum": 200
+                        }
+                    },
+                    "required": ["url"],
+                    "additionalProperties": false
+                }),
+                _ => json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            };
+            let ann = crate::tools::annotations(
+                b.read_only,
+                b.destructive,
+                b.idempotent,
+                b.open_world,
+                trust_annotations,
+            );
+            json!({
+                "name": b.name,
+                "description": b.description,
+                "inputSchema": input_schema,
+                "annotations": ann
+            })
+        })
+        .collect()
+}
 
 pub async fn execute(state: Arc<AppState>, session_id: &str, raw_args: Value) -> Result<String> {
     execute_with_sync_cap(state, session_id, raw_args, None).await

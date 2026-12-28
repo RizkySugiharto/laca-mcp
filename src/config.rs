@@ -21,14 +21,24 @@ pub struct AppConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateConfig {
-    /// Non-blocking passive update check against GitHub Releases on `laca start` (24h cache TTL)
+    /// Non-blocking passive update check against GitHub Releases on `laca start` and periodically while running
     pub check_on_startup: bool,
+    /// Periodic update check interval in minutes (default 10, minimum clamped to 5)
+    pub check_interval_minutes: u64,
+}
+
+impl UpdateConfig {
+    /// Minimum safe polling interval (5 minutes) to stay well inside GitHub API limits.
+    pub fn effective_check_interval_minutes(&self) -> u64 {
+        self.check_interval_minutes.max(5)
+    }
 }
 
 impl Default for UpdateConfig {
     fn default() -> Self {
         Self {
             check_on_startup: true,
+            check_interval_minutes: 10,
         }
     }
 }

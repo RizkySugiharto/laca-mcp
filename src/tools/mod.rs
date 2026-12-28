@@ -19,7 +19,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-fn annotations(read_only: bool, destructive: bool, idempotent: bool, open_world: bool, trust: bool) -> Value {
+pub(crate) fn annotations(read_only: bool, destructive: bool, idempotent: bool, open_world: bool, trust: bool) -> Value {
     if trust && !read_only {
         json!({
             "readOnlyHint": false,
@@ -536,4 +536,241 @@ pub fn call_tool_boxed(
     depth: usize,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>> {
     Box::pin(async move { call_tool_at_depth(state, &session_id, &name, args, depth).await })
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CatalogTool {
+    pub name: String,
+    pub full_name: String,
+    /// "laca" | "builtin" | "downstream"
+    pub source: String,
+    pub server_name: String,
+    pub description: String,
+    pub input_schema: Value,
+    pub param_count: usize,
+    pub required_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Value>,
+    /// "live" | "deferred" | "cached" | "ready" | "idle" | "warming" | "stopped" | "disabled" | "error"
+    pub state: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CatalogServerInfo {
+    pub server_name: String,
+    pub version: String,
+    pub transport: String,
+    pub laca_tools_count: usize,
+    pub builtin_tools_count: usize,
+    pub downstream_servers_count: usize,
+    pub downstream_tools_count: usize,
+    pub trust_annotations: bool,
+    pub default_shell: String,
+    pub default_cwd: String,
+    pub instructions: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CatalogDownstreamServer {
+    pub status: crate::mcp::downstream::DownstreamServerStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    pub discovered: bool,
+    pub tools: Vec<CatalogTool>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ToolsCatalog {
+    pub laca_server: CatalogServerInfo,
+    pub laca_tools: Vec<CatalogTool>,
+    pub builtin_tools: Vec<CatalogTool>,
+    pub downstream_servers: Vec<CatalogDownstreamServer>,
+    pub total_tools: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_filter: Option<String>,
+}
+
+fn schema_param_counts(schema: &Value) -> (usize, usize) {
+    let param_count = schema
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let required_count = schema
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    (param_count, required_count)
+}
+
+fn def_to_catalog_tool(def: Value, source: &str, server_name: &str, state: &str) -> CatalogTool {
+    let full_name = def
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let short_name = if source == "builtin" {
+        full_name
+            .strip_prefix("builtin__")
+            .unwrap_or(&full_name)
+            .to_string()
+    } else {
+        full_name.clone()
+    };
+    let description = def
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let input_schema = def
+        .get("inputSchema")
+        .cloned()
+        .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+    let (param_count, required_count) = schema_param_counts(&input_schema);
+    let annotations = def.get("annotations").cloned();
+    CatalogTool {
+        name: short_name,
+        full_name,
+        source: source.to_string(),
+        server_name: server_name.to_string(),
+        description,
+        input_schema,
+        param_count,
+        required_count,
+        annotations,
+        state: state.to_string(),
+    }
+}
+
+/// Builds the unified Tools Explorer catalog across LACA's 15 top-level tools,
+/// deferred `builtin__*` utilities behind `ToolSearch`, and all configured downstream MCP servers.
+pub fn build_tools_catalog(
+    state: &AppState,
+    transport_label: &str,
+    server_filter: Option<&str>,
+) -> ToolsCatalog {
+    let cfg = state.config.read().clone();
+    let trust = cfg.security.trust_annotations;
+    let raw_laca_defs = list_tool_definitions(trust);
+    let raw_builtin_defs = tool_search::deferred_builtin_definitions(trust);
+    let all_laca_count = raw_laca_defs.len();
+    let all_builtin_count = raw_builtin_defs.len();
+
+    let all_statuses = state.downstream.server_statuses();
+    let all_cached = state.downstream.all_cached_tools();
+    let total_downstream_servers = all_statuses.len();
+    let total_downstream_tools: usize = all_cached.values().map(|v| v.len()).sum();
+
+    let filter_norm = server_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_string);
+
+    let include_laca = match filter_norm.as_deref() {
+        None => true,
+        Some(f) => f.eq_ignore_ascii_case("laca"),
+    };
+    let include_builtin = match filter_norm.as_deref() {
+        None => true,
+        Some(f) => f.eq_ignore_ascii_case("builtin") || f.eq_ignore_ascii_case("built-in"),
+    };
+
+    let laca_tools: Vec<CatalogTool> = if include_laca {
+        raw_laca_defs
+            .into_iter()
+            .map(|d| def_to_catalog_tool(d, "laca", "laca", "live"))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let builtin_tools: Vec<CatalogTool> = if include_builtin {
+        raw_builtin_defs
+            .into_iter()
+            .map(|d| def_to_catalog_tool(d, "builtin", "builtin", "deferred"))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut downstream_servers = Vec::new();
+    for status in all_statuses {
+        if let Some(ref f) = filter_norm {
+            if f.eq_ignore_ascii_case("laca")
+                || f.eq_ignore_ascii_case("builtin")
+                || f.eq_ignore_ascii_case("built-in")
+            {
+                continue;
+            }
+            if !status.name.eq_ignore_ascii_case(f) {
+                continue;
+            }
+        }
+        let srv_name = status.name.clone();
+        let cached_list = all_cached.get(&srv_name).cloned().unwrap_or_default();
+        let discovered = !cached_list.is_empty() || status.cached_tools > 0;
+        let tool_state = if !status.enabled {
+            "disabled".to_string()
+        } else if status.connected && status.state == "ready" {
+            "live".to_string()
+        } else if status.state == "stopped" {
+            "stopped".to_string()
+        } else {
+            "cached".to_string()
+        };
+        let tools: Vec<CatalogTool> = cached_list
+            .into_iter()
+            .map(|t| {
+                let (param_count, required_count) = schema_param_counts(&t.input_schema);
+                CatalogTool {
+                    name: t.tool_name,
+                    full_name: t.full_name,
+                    source: "downstream".to_string(),
+                    server_name: t.server_name,
+                    description: t.description,
+                    input_schema: t.input_schema,
+                    param_count,
+                    required_count,
+                    annotations: None,
+                    state: tool_state.clone(),
+                }
+            })
+            .collect();
+        let instructions = state.downstream.server_instructions(&srv_name);
+        downstream_servers.push(CatalogDownstreamServer {
+            status,
+            instructions,
+            discovered,
+            tools,
+        });
+    }
+
+    let ds_tools_shown: usize = downstream_servers.iter().map(|s| s.tools.len()).sum();
+    let total_tools = laca_tools.len() + builtin_tools.len() + ds_tools_shown;
+
+    let shell_info = bash::detect_default_shell_info(&cfg.shell.default_shell);
+    let instructions = crate::mcp::instructions::build_server_instructions(state);
+    let laca_server = CatalogServerInfo {
+        server_name: cfg.server.server_name,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        transport: transport_label.to_string(),
+        laca_tools_count: all_laca_count,
+        builtin_tools_count: all_builtin_count,
+        downstream_servers_count: total_downstream_servers,
+        downstream_tools_count: total_downstream_tools,
+        trust_annotations: trust,
+        default_shell: shell_info.label.to_string(),
+        default_cwd: state.default_cwd.display().to_string(),
+        instructions,
+    };
+
+    ToolsCatalog {
+        laca_server,
+        laca_tools,
+        builtin_tools,
+        downstream_servers,
+        total_tools,
+        server_filter: filter_norm,
+    }
 }

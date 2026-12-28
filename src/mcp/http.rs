@@ -69,6 +69,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Loopback-only Admin UI & Local Control API
         .route("/", get(ui::dashboard_page))
         .route("/api/local/status", get(ui::api_local_status))
+        .route("/api/local/tools", get(ui::api_local_tools))
+        .route("/api/local/update/check", post(ui::api_update_check))
+        .route("/api/local/update/dismiss", post(ui::api_update_dismiss))
+        .route("/api/local/update/apply", post(ui::api_update_apply))
+        .route("/api/local/update/status", get(ui::api_update_status))
         .route("/api/local/events/{id}", get(ui::api_local_event_detail))
         .route("/api/local/logs", get(ui::api_local_logs))
         .route("/api/local/refresh-skills", post(ui::api_refresh_skills))

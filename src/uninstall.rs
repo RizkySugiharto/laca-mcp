@@ -3,7 +3,7 @@ use crate::config::AppConfig;
 use crate::update::{InstallChannel, cleanup_old_binaries, detect_install_channel};
 use anyhow::{Context, Result, bail};
 use console::style;
-use dialoguer::{Confirm, theme::ColorfulTheme};
+use dialoguer::Confirm;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -290,7 +290,7 @@ pub async fn run_uninstall_command(data_dir: &Path, opts: UninstallOptions) -> R
     if opts.dry_run {
         println!(
             "\n{} Dry run complete. No files or settings were modified.",
-            style("•").cyan().bold()
+            style("-").cyan().bold()
         );
         return Ok(());
     }
@@ -299,7 +299,7 @@ pub async fn run_uninstall_command(data_dir: &Path, opts: UninstallOptions) -> R
         if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
             bail!("non-interactive terminal detected; re-run with `--yes` (or `--dry-run`)");
         }
-        let theme = ColorfulTheme::default();
+        let theme = crate::cli_prompt_theme();
         let confirmed = Confirm::with_theme(&theme)
             .with_prompt("Proceed with uninstalling laca?")
             .default(false)
@@ -323,7 +323,7 @@ pub async fn run_uninstall_command(data_dir: &Path, opts: UninstallOptions) -> R
 
     // 1. Disable OS autostart
     match autostart::disable_autostart() {
-        Ok(true) => println!("{} Removed OS login autostart entry.", style("✔").green().bold()),
+        Ok(true) => println!("{} Removed OS login autostart entry.", style("[OK]").green().bold()),
         Ok(false) => {}
         Err(err) => eprintln!("{} Could not disable autostart: {err:#}", style("!").yellow().bold()),
     }
@@ -336,7 +336,7 @@ pub async fn run_uninstall_command(data_dir: &Path, opts: UninstallOptions) -> R
         match remove_windows_user_path_entry(win_dir) {
             Ok(true) => println!(
                 "{} Removed {} from Windows User PATH.",
-                style("✔").green().bold(),
+                style("[OK]").green().bold(),
                 win_dir.display()
             ),
             Ok(false) => {}
@@ -355,7 +355,7 @@ pub async fn run_uninstall_command(data_dir: &Path, opts: UninstallOptions) -> R
             })?;
             println!(
                 "{} Deleted user data directory {}.",
-                style("✔").green().bold(),
+                style("[OK]").green().bold(),
                 plan.data_dir.display()
             );
         }
@@ -372,7 +372,7 @@ pub async fn run_uninstall_command(data_dir: &Path, opts: UninstallOptions) -> R
             } else {
                 println!(
                     "{} Deleted binary cache {}.",
-                    style("✔").green().bold(),
+                    style("[OK]").green().bold(),
                     cache_dir.display()
                 );
             }
@@ -391,7 +391,7 @@ pub async fn run_uninstall_command(data_dir: &Path, opts: UninstallOptions) -> R
                 schedule_windows_self_delete(&plan.exe_path, remove_parent)?;
                 println!(
                     "{} Scheduled removal of {} immediately after exit.",
-                    style("✔").green().bold(),
+                    style("[OK]").green().bold(),
                     plan.exe_path.display()
                 );
             }
@@ -407,7 +407,7 @@ pub async fn run_uninstall_command(data_dir: &Path, opts: UninstallOptions) -> R
                 }
                 println!(
                     "{} Removed executable {}.",
-                    style("✔").green().bold(),
+                    style("[OK]").green().bold(),
                     plan.exe_path.display()
                 );
             }
@@ -424,12 +424,12 @@ pub async fn run_uninstall_command(data_dir: &Path, opts: UninstallOptions) -> R
                 }
                 println!(
                     "{} Uninstalled global npm package `laca-mcp`.",
-                    style("✔").green().bold()
+                    style("[OK]").green().bold()
                 );
             } else {
                 println!(
                     "{} Detected transient `npx` cache launcher (no global `laca-mcp` package installed).",
-                    style("•").cyan().bold()
+                    style("-").cyan().bold()
                 );
             }
             if plan.purge {
@@ -438,7 +438,7 @@ pub async fn run_uninstall_command(data_dir: &Path, opts: UninstallOptions) -> R
                     let _ = schedule_windows_self_delete(&plan.exe_path, true);
                     println!(
                         "{} Scheduled cached binary removal for {} after exit.",
-                        style("✔").green().bold(),
+                        style("[OK]").green().bold(),
                         plan.exe_path.display()
                     );
                 }
@@ -450,7 +450,7 @@ pub async fn run_uninstall_command(data_dir: &Path, opts: UninstallOptions) -> R
                         let _ = std::fs::remove_dir_all(cache_dir);
                         println!(
                             "{} Deleted npm binary cache {}.",
-                            style("✔").green().bold(),
+                            style("[OK]").green().bold(),
                             cache_dir.display()
                         );
                     }
@@ -467,19 +467,19 @@ pub async fn run_uninstall_command(data_dir: &Path, opts: UninstallOptions) -> R
             }
             println!(
                 "{} Uninstalled `local-agentic-coding-assistant-mcp` via Cargo.",
-                style("✔").green().bold()
+                style("[OK]").green().bold()
             );
         }
         InstallChannel::LocalBuild => {
             println!(
                 "{} Detected local Cargo build ({}); skipped deleting build output.",
-                style("•").cyan().bold(),
+                style("-").cyan().bold(),
                 plan.exe_path.display()
             );
         }
     }
 
-    println!("\n{} LACA uninstall finished.", style("✔").green().bold());
+    println!("\n{} LACA uninstall finished.", style("[OK]").green().bold());
     Ok(())
 }
 

@@ -8,7 +8,7 @@ use deps::{
     DependencyCheckResult, DependencySpec, PlatformEnv, check_dependency,
     plan_install_command_for_host, prewarm_npm_package, run_install_command,
 };
-use dialoguer::{Confirm, MultiSelect, theme::ColorfulTheme};
+use dialoguer::{Confirm, MultiSelect};
 use std::collections::{HashMap, HashSet};
 
 /// Plug-and-play extension trait for recommended downstream MCP servers.
@@ -98,12 +98,12 @@ pub async fn ensure_script_runtimes_for_setup(
             min_minor: 10,
         },
     ];
-    let theme = ColorfulTheme::default();
+    let theme = crate::cli_prompt_theme();
     let mut outcome = ScriptRuntimesOutcome::default();
 
     println!(
         "  {} Checking script runtimes for `McpScript` (Node.js >= 20, Python >= 3.10)...",
-        style("•").cyan().bold()
+        style("-").cyan().bold()
     );
 
     for spec in &specs {
@@ -112,7 +112,7 @@ pub async fn ensure_script_runtimes_for_setup(
             DependencyCheckResult::Satisfied { detail } => {
                 println!(
                     "  {} Runtime OK: {} ({})",
-                    style("✔").green().bold(),
+                    style("[OK]").green().bold(),
                     label,
                     style(detail).dim()
                 );
@@ -120,7 +120,7 @@ pub async fn ensure_script_runtimes_for_setup(
             }
             DependencyCheckResult::Missing { reason } => {
                 println!(
-                    "  {} Missing runtime: {} — {}",
+                    "  {} Missing runtime: {} - {}",
                     style("!").yellow().bold(),
                     style(&label).bold(),
                     reason
@@ -145,14 +145,14 @@ pub async fn ensure_script_runtimes_for_setup(
                         false
                     };
                     if should_install {
-                        println!("  {} Installing {label}...", style("•").cyan().bold());
+                        println!("  {} Installing {label}...", style("-").cyan().bold());
                         match run_install_command(&cmd).await {
                             Ok(()) => {
                                 outcome.installed.push(label.clone());
                                 if check_dependency(spec).is_satisfied() {
                                     println!(
                                         "  {} Installed and verified {label}.",
-                                        style("✔").green().bold()
+                                        style("[OK]").green().bold()
                                     );
                                     true
                                 } else {
@@ -166,7 +166,7 @@ pub async fn ensure_script_runtimes_for_setup(
                             Err(err) => {
                                 println!(
                                     "  {} Auto-install failed: {err:#}",
-                                    style("✘").red().bold()
+                                    style("[ERR]").red().bold()
                                 );
                                 println!("    Manual install: {}", style(spec.manual_hint()).dim());
                                 false
@@ -273,7 +273,7 @@ pub fn resolve_requested_ids(
     Ok(out)
 }
 
-/// Execute the interactive (`↑/↓` move, `Space` select, `Enter` submit) or non-interactive
+/// Execute the interactive (`Up/Down` move, `Space` select, `Enter` submit) or non-interactive
 /// MCP recommendation flow, handling prerequisite checks, confirmed auto-installation,
 /// optional npm pre-caching, and `config.toml` reconciliation.
 pub async fn run_recommendations_flow(
@@ -296,7 +296,7 @@ pub async fn run_recommendations_flow(
     let selected_ids: Vec<String> = if !opts.selected_ids.is_empty() {
         resolve_requested_ids(&opts.selected_ids, &catalog)?
     } else if opts.interactive {
-        let theme = ColorfulTheme::default();
+        let theme = crate::cli_prompt_theme();
         let labels: Vec<String> = catalog
             .iter()
             .map(|r| {
@@ -305,7 +305,7 @@ pub async fn run_recommendations_flow(
                 } else {
                     ""
                 };
-                format!("{}{} — {}", r.display_name(), tag, r.summary())
+                format!("{}{} - {}", r.display_name(), tag, r.summary())
             })
             .collect();
         let defaults: Vec<bool> = catalog
@@ -314,14 +314,14 @@ pub async fn run_recommendations_flow(
             .collect();
 
         let Some(chosen_indices) = MultiSelect::with_theme(&theme)
-            .with_prompt("Select recommended MCP servers (↑/↓ move, Space select, Enter submit)")
+            .with_prompt("Select recommended MCP servers (Up/Down move, Space select, Enter submit)")
             .items(&labels)
             .defaults(&defaults)
             .interact_opt()?
         else {
             println!(
                 "  {} Skipped MCP recommendations (Esc pressed).",
-                style("•").dim()
+                style("-").dim()
             );
             return Ok(outcome);
         };
@@ -338,7 +338,7 @@ pub async fn run_recommendations_flow(
 
     // 1. Reconcile unchecked previously configured built-in recommendations (interactive only).
     if opts.interactive && opts.selected_ids.is_empty() {
-        let theme = ColorfulTheme::default();
+        let theme = crate::cli_prompt_theme();
         for rec in &catalog {
             let id = rec.id();
             if previously_configured.contains(id) && !selected_set.contains(id) {
@@ -355,7 +355,7 @@ pub async fn run_recommendations_flow(
                     outcome.changed = true;
                     println!(
                         "  {} Removed '{}' from downstream MCP config.",
-                        style("•").yellow(),
+                        style("-").yellow(),
                         id
                     );
                 }
@@ -398,7 +398,7 @@ pub async fn run_recommendations_flow(
     }
 
     let mut dep_satisfied: HashMap<String, bool> = HashMap::new();
-    let theme = ColorfulTheme::default();
+    let theme = crate::cli_prompt_theme();
 
     for key in &dep_order {
         let spec = &dep_specs[key];
@@ -407,7 +407,7 @@ pub async fn run_recommendations_flow(
             DependencyCheckResult::Satisfied { detail } => {
                 println!(
                     "  {} Dependency OK: {} ({})",
-                    style("✔").green().bold(),
+                    style("[OK]").green().bold(),
                     spec.display_label(),
                     style(detail).dim()
                 );
@@ -419,7 +419,7 @@ pub async fn run_recommendations_flow(
                     .map(|v| v.join(", "))
                     .unwrap_or_default();
                 println!(
-                    "\n  {} Missing prerequisite for [{}]: {} — {}",
+                    "\n  {} Missing prerequisite for [{}]: {} - {}",
                     style("!").yellow().bold(),
                     style(&req_by).cyan(),
                     style(spec.display_label()).bold(),
@@ -450,7 +450,7 @@ pub async fn run_recommendations_flow(
                     if should_install {
                         println!(
                             "  {} Installing {}...",
-                            style("•").cyan().bold(),
+                            style("-").cyan().bold(),
                             spec.display_label()
                         );
                         match run_install_command(&cmd).await {
@@ -459,7 +459,7 @@ pub async fn run_recommendations_flow(
                                 if recheck.is_satisfied() {
                                     println!(
                                         "  {} Installed and verified {}.",
-                                        style("✔").green().bold(),
+                                        style("[OK]").green().bold(),
                                         spec.display_label()
                                     );
                                     dep_satisfied.insert(key.clone(), true);
@@ -476,7 +476,7 @@ pub async fn run_recommendations_flow(
                             Err(err) => {
                                 println!(
                                     "  {} Auto-install failed: {err:#}",
-                                    style("✘").red().bold()
+                                    style("[ERR]").red().bold()
                                 );
                                 println!("    Manual install: {}", style(spec.manual_hint()).dim());
                                 dep_satisfied.insert(key.clone(), false);
@@ -545,7 +545,7 @@ pub async fn run_recommendations_flow(
         outcome.changed = true;
         println!(
             "  {} Configured downstream MCP '{}' ({}).",
-            style("✔").green().bold(),
+            style("[OK]").green().bold(),
             rec.id(),
             style(rec.repo_url()).dim()
         );
@@ -570,20 +570,20 @@ pub async fn run_recommendations_flow(
             if should_prewarm {
                 println!(
                     "  {} Pre-caching `{pkg}` (with native optionalDependencies)...",
-                    style("•").cyan().bold()
+                    style("-").cyan().bold()
                 );
                 match prewarm_npm_package(pkg).await {
                     Ok(Some(detail)) => {
                         println!(
                             "  {} Pre-cached `{pkg}` (node-cache ready: {}).",
-                            style("✔").green().bold(),
+                            style("[OK]").green().bold(),
                             style(detail).dim()
                         );
                     }
                     Ok(None) => {
                         println!(
                             "  {} Pre-cached `{pkg}`.",
-                            style("✔").green().bold()
+                            style("[OK]").green().bold()
                         );
                     }
                     Err(err) => {

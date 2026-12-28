@@ -15,7 +15,7 @@ Single Rust binary. Built-in OAuth 2.1 security. Automated Tailscale Funnel or C
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-ff7a1a?style=flat-square" alt="License: PolyForm Noncommercial 1.0.0" /></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built%20with-Rust%202024-0f0f0f?style=flat-square&logo=rust&logoColor=ff7a1a" alt="Built with Rust" /></a>
   <a href="docs/protocols-oauth-mcp.md"><img src="https://img.shields.io/badge/MCP-Streamable%20HTTP%20%2B%20Stdio-151515?style=flat-square" alt="MCP Streamable HTTP and Stdio" /></a>
-  <a href="docs/tools-reference.md"><img src="https://img.shields.io/badge/Tools-13%20Hybrid%20Batch-4ade80?style=flat-square&labelColor=0f0f0f" alt="13 Hybrid Batch Tools" /></a>
+  <a href="docs/tools-reference.md"><img src="https://img.shields.io/badge/Tools-15%20Hybrid%20%2B%20Code%20Mode-4ade80?style=flat-square&labelColor=0f0f0f" alt="15 Hybrid Batch and Code Mode Tools" /></a>
   <a href="docs/security-model.md"><img src="https://img.shields.io/badge/Auth-OAuth%202.1%20%2B%20PKCE%20%2B%20PIN-ff7a1a?style=flat-square&labelColor=0f0f0f" alt="OAuth 2.1 PKCE and 6-Digit PIN" /></a>
   <img src="https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-a3a29c?style=flat-square&labelColor=0f0f0f" alt="Supports Windows, macOS, and Linux" />
   <a href="https://github.com/RizkySugiharto/laca-mcp/actions"><img src="https://img.shields.io/badge/CI-Release%20Matrix-151515?style=flat-square&logo=githubactions&logoColor=f3f2ed" alt="Release Matrix" /></a>
@@ -62,10 +62,10 @@ Normally, web AI assistants like Gemini Web, ChatGPT Web, Claude Web, and Grok W
 
 1. A free tunnel (**Tailscale Funnel** or **Cloudflare Tunnel**) gives your computer a temporary or permanent `https://...` address without changing your home Wi-Fi router settings.
 2. **LACA** sits behind that address and blocks everyone who does not have your **OAuth 2.1 login token** (approved with a **6-digit PIN** that only you can see on your own screen).
-3. Once connected, Gemini Web, ChatGPT Web, Claude Web, or Grok Web can call **13 built-in tools** (grouped and batched so requests stay fast and avoid timeouts) to help you inspect projects, write or fix files, and run commands.
+3. Once connected, Gemini Web, ChatGPT Web, Claude Web, or Grok Web can call **15 built-in tools** (grouped and batched so requests stay fast and avoid timeouts) to help you inspect projects, write or fix files, and run commands.
 
 <p align="center">
-  <img src="assets/architecture.svg" alt="LACA architecture showing Gemini Web connecting through Tailscale Funnel or Cloudflared HTTP/2 into the OAuth 2.1 gate, isolated loopback control plane, and 13-tool batch harness" width="100%" />
+  <img src="assets/architecture.svg" alt="LACA architecture showing Gemini Web connecting through Tailscale Funnel or Cloudflared HTTP/2 into the OAuth 2.1 gate, isolated loopback control plane, and 15-tool batch harness" width="100%" />
 </p>
 
 ---
@@ -149,7 +149,7 @@ If you want to compile LACA directly from this repository:
 
 ---
 
-### Step 3: Run the 3-Question Setup Wizard
+### Step 3: Run the 5-Step Setup Wizard
 
 In the same terminal window, run:
 
@@ -159,13 +159,15 @@ laca setup
 
 *(If you built from source without copying `laca` onto your `PATH`, run `.\target\release\laca.exe setup` on Windows or `./target/release/laca setup` on macOS/Linux.)*
 
-Use your **Up / Down arrow keys** and press **Enter** to answer three simple questions:
+Use your **Up / Down arrow keys** (`Space` to toggle multi-select items) and press **Enter**:
 
-| Question | Recommended Choice | What It Means |
+| Step | Recommended Choice | What It Means |
 | :--- | :--- | :--- |
-| **1. Select tunnel provider** | **Tailscale Funnel** | Gives you a permanent `https://<name>.ts.net/mcp` address. Choose **Cloudflare Tunnel** if you want zero accounts (temporary address), or **None** for local-only testing. |
-| **2. Relax Gemini Web confirmation popups?** | **No** *(Safer)* | Gemini Web asks for your approval before editing files or running terminal commands. Choose **Yes** only if you trust every prompt on your personal PC. |
-| **3. Start server & tunnel now?** | **Yes** | Starts LACA right away and opens your private local dashboard in your browser. |
+| **1. Select tunnel provider** | **Tailscale Funnel** | Gives you a permanent `https://<name>.ts.net/mcp` address. Choose **Cloudflare Tunnel** for zero accounts (temporary address), or **None** for local-only testing. |
+| **2. Relax confirmation popups?** | **No** *(Safer)* | Cloud clients ask before editing files or running shell commands. Choose **Yes** only if you trust every prompt on your personal PC. |
+| **3. Optional script runtimes** | Install if needed | Probes **Node.js >= 20** and **Python >= 3.10** (powering `McpScript` Code Mode and recommended MCP servers) with confirmed OS package-manager install. |
+| **4. Recommended MCP servers** | Optional (`computer-use`) | Interactive catalog (`laca recommend`) with prerequisite checks, confirmed install, and `_npx` pre-caching (e.g. `@zavora-ai/computer-use-mcp`). |
+| **5. Start server & tunnel now?** | **Yes** | Starts LACA right away and opens your private local dashboard in your browser. |
 
 ---
 
@@ -190,7 +192,7 @@ On that page:
 
 ### Step 5: Connect LACA to Gemini Web, ChatGPT Web, or Claude Web
 
-Choose the AI client you use below. Both connect through OAuth 2.1 with Dynamic Client Registration (DCR) and share the same 13-tool harness.
+Choose the AI client you use below. Both connect through OAuth 2.1 with Dynamic Client Registration (DCR) and share the same 15-tool harness.
 
 #### Option A: Gemini Web (`gemini.google.com`)
 
@@ -201,7 +203,7 @@ Choose the AI client you use below. Both connect through OAuth 2.1 with Dynamic 
 5. **Leave Client ID and Client Secret blank.** LACA configures OAuth 2.1 automatically.
 6. Click **Connect**.
 7. A secure approval popup appears: enter your **6-digit LACA Approval PIN** and click **Approve Access**.
-8. Open the **Tool Schemas** tab in Developer Mode to verify all **13 tools** appear.
+8. Open the **Tool Schemas** tab in Developer Mode to verify all **15 tools** appear.
 
 Full guide: [docs/gemini-web-setup.md](docs/gemini-web-setup.md).
 
@@ -289,25 +291,35 @@ See [docs/configuration.md](docs/configuration.md) for all CLI flags, `config.to
 
 ## What LACA Can Do
 
-### The 13-Tool Hybrid Batch Harness
+### The 15-Tool Hybrid Batch & Code Mode Harness
 
-Gemini Web limits how many tool calls it can make per turn and enforces a ~60-second timeout. LACA keeps its surface frozen at **13 flat, batched tools** so tasks finish in fewer round trips and long jobs move to the background cleanly:
+Gemini Web limits how many tool calls it can make per turn and enforces a ~60-second timeout. LACA keeps its surface frozen at **15 flat, batched tools** so complex, reactive, or multi-step jobs run locally in fewer web round trips:
 
 | Tool | Plain-English Role | Safety Mode (Default) |
 | :--- | :--- | :--- |
-| **`Batch`** | Run up to 25 steps (reads in parallel, edits sequentially) in **1 call** | Asks confirmation |
+| **`Batch`** | Run up to 25 steps (reads in parallel, edits sequentially, direct `mcp__*` / `builtin__*` support) in **1 call** | Asks confirmation |
+| **`McpBatch`** | Run declarative external/local pipelines (up to 100 templates, `vars`, `repeat`, `for_each`, `save_as`, `when_*`, `until_*`) with `600s` `Monitor` promotion | Asks confirmation |
+| **`McpScript`** | Run **Python >= 3.10** or **JavaScript (Node >= 20)** Code Mode scripts with unlimited bridged MCP/tool/`Agent` calls over an authenticated loopback bridge | Asks confirmation |
 | **`Read`** | Read 1 file or up to 16 files at once with line numbers and dedup | Read-only (auto-runs) |
 | **`Write`** | Create or overwrite 1 to 20 files with automatic undo backups | Asks confirmation |
 | **`Edit`** | Make targeted text replacements (up to 30 edits) with diff output | Asks confirmation |
 | **`Glob`** | Find files quickly by name pattern (respects `.gitignore`) | Read-only (auto-runs) |
 | **`Grep`** | Search text inside files using built-in parallel ripgrep | Read-only (auto-runs) |
 | **`Bash`** | Run terminal commands (auto-backgrounds long jobs before timeout) | Asks confirmation |
-| **`Monitor`** | Start, poll, list, or stop background jobs and async agents | Asks confirmation |
+| **`Monitor`** | Start, poll, list, or stop background jobs, promoted `mcp-*`/`script-*` tasks, and async agents | Asks confirmation |
 | **`RepoMap`** | Build a smart code outline using Tree-sitter (8 languages) + RAG | Read-only (auto-runs) |
 | **`Skill`** | Search and load local `SKILL.md` instruction guides | Read-only (auto-runs) |
 | **`snip`** | Inspect long truncated outputs and save working-memory notes | Read-only (auto-runs) |
-| **`ToolSearch`** | Run extra built-ins (`git_status`, `git_diff`, `file_undo`, `web_fetch`) and other local MCP servers | External / ask |
-| **`Agent`** | Run a focused local helper subagent (with optional git worktree isolation) | Asks confirmation |
+| **`ToolSearch`** | Compact-schema discovery (~5x smaller), deferred built-ins (`git_status`, `git_diff`, `file_undo`, `web_fetch`), and downstream MCP servers | External / ask |
+| **`Agent`** | Run a focused local autonomous subagent (unlimited turns option, multimodal screenshot vision, CLI/HTTP backends, optional git worktree isolation) | Asks confirmation |
+
+### Key Updates & Optimizations (`v0.5.0` – `v0.6.0`)
+
+- **Tools Explorer (`Tools` tab + `laca tools`)**: Browse LACA's own server metadata (`server_name`, version, transport, counts, `trust_annotations`, shell, CWD, and generated `initialize.instructions`), all 15 top-level tools, 4 deferred built-ins, and cached/live downstream MCP tool schemas. Served lazily via strict-loopback `GET /api/local/tools` (so `/api/local/status` stays lightweight). Click any row to open the **Tool Detail** modal with parsed parameters, safety annotations, server instructions, syntax-tinted JSON `inputSchema`, and copy buttons. Also available from the CLI via `laca tools [--server <name>] [--json]`.
+- **10-Minute ETag Update Reminder & Dashboard Self-Update**: While `laca start` runs, LACA checks GitHub Releases every **10 minutes** (configurable via `[update] check_interval_minutes`, minimum `5`) using `If-None-Match` ETags so unchanged checks preserve API quota. The topbar version pill and dismissible update banner display upgrade commands, collapsible release notes, **`Check Now`**, **`Dismiss`**, and an async **`Update Now`** button with channel-aware handling (`standalone` SHA-256 + `--version` smoke check + optional auto-restart, global `npm`, transient `npx` guidance, `cargo install`, and guarded `local_build`), live phase/log output, and shared `dismissed_version` with interactive CLI reminders (`laca update --dismiss`; `laca stdio` stays silent).
+- **Anti-Call-Limit & Discovery Optimizations**: Compact typed signatures in `ToolSearch` (~5x smaller than raw JSON schemas, reducing truncation and repeat calls), iterable JS `mcp.tools("<server>")` array ergonomics, rolling per-client HTTP call-budget telemetry (`budget_warn_at = 5`, `budget_handoff_at = 8`, `90s` idle reset) with graceful `Monitor` handoffs, and desktop notifications on background `Agent`/`McpScript` completion.
+- **Dashboard & Control-Plane Upgrades**: Per-server downstream MCP lifecycle controls (`Start`/`Stop`, `Restart`, persistent `Enable`/`Disable`, **`Tools`** jump button), pinned **`LACA (This Server)`** card inside **`OAuth & MCPs`**, per-client OAuth token count & **`Revoke`** button, framed lazy-loading **Event Detail** JSON modal with masked `Show Secrets` toggle, **Access Scopes** tab with native OS folder picker, and clean Windows console/output handling.
+- **Plug-and-Play MCP Recommendations**: `laca recommend` (`--list`, `--install computer-use`) probes OS prerequisites, installs missing runtimes with confirmation, and pre-caches `_npx` packages.
 
 Full parameter documentation lives in [docs/tools-reference.md](docs/tools-reference.md).
 
@@ -316,7 +328,7 @@ Full parameter documentation lives in [docs/tools-reference.md](docs/tools-refer
 | Feature | Manual Copy-Paste | Basic Local MCP Server | LACA (`laca-mcp`) |
 | :--- | :--- | :--- | :--- |
 | Works with Gemini Web, ChatGPT Web & Claude Web | Manual only | Usually fails (`localhost` blocked) | Built-in HTTPS tunnel + OAuth 2.1 DCR + RFC 9207 `iss` |
-| Setup difficulty | High (lots of pasting) | Often requires manual ngrok/reverse proxy | 3-question arrow-key `laca setup` |
+| Setup difficulty | High (lots of pasting) | Often requires manual ngrok/reverse proxy | 5-step arrow-key `laca setup` |
 | Rust / Node / Python runtime required | None | Often requires Node or Python | Single static Rust binary |
 | Handles Gemini Web ~60s timeout | N/A | Often times out on long builds | `<=48s` cap + auto-backgrounding to `Monitor` |
 | Security boundary | Manual | Often lacks PIN consent or proxy header checks | OAuth 2.1 + PKCE S256 + 6-digit PIN + `403` tunnel isolation |
@@ -384,7 +396,7 @@ No. LACA runs locally on your computer with zero telemetry or third-party analyt
 To prevent accidental leaks when you share screenshots, stream your screen, or copy logs into a bug report. Click the eye icon to view them or click **Copy** to copy the real value directly.
 
 ### Can I update or uninstall LACA cleanly?
-Yes. Run `laca update` (or `laca update --check` to check first) to upgrade with mandatory SHA-256 verification against `SHA256SUMS.txt`. Your OAuth tokens, active sessions, and `config.toml` live in `%APPDATA%\laca` (Windows) or `~/.laca` (macOS/Linux) and survive upgrades. To remove LACA later, run `laca uninstall` (use `--dry-run` to preview, or `--purge` to also delete your data directory); it never uninstalls system Tailscale. After upgrading, restart any running `laca start` server and click **Sync schema** in Gemini Web Developer Mode so it picks up any updated tool descriptions.
+Yes. LACA checks GitHub Releases every 10 minutes (with `If-None-Match` ETags) and reminds you in the loopback dashboard and interactive CLI commands (`laca stdio` stays quiet). Click **Update Now** in the dashboard (with live progress logs and optional auto-restart for standalone installs) or run `laca update` (`--check` to preview, `--dismiss` to mute that release) with mandatory SHA-256 verification against `SHA256SUMS.txt`. Your OAuth tokens, active sessions, and `config.toml` live in `%APPDATA%\laca` (Windows) or `~/.laca` (macOS/Linux) and survive upgrades. To remove LACA later, run `laca uninstall` (use `--dry-run` to preview, or `--purge` to also delete your data directory); it never uninstalls system Tailscale. After upgrading, restart any running `laca start` server and click **Sync schema** in Gemini Web Developer Mode so it picks up any updated tool descriptions.
 
 ---
 
@@ -410,7 +422,7 @@ Yes. Run `laca update` (or `laca update --check` to check first) to upgrade with
 | [docs/chatgpt-web-setup.md](docs/chatgpt-web-setup.md) | ChatGPT Web custom MCP server OAuth 2.1 DCR guide |
 | [docs/claude-web-setup.md](docs/claude-web-setup.md) | Claude Web custom connector OAuth 2.1 DCR guide |
 | [docs/grok-web-setup.md](docs/grok-web-setup.md) | Grok Web custom MCP connector OAuth 2.1 DCR guide |
-| [docs/tools-reference.md](docs/tools-reference.md) | Full reference for all 13 tools and deferred built-ins |
+| [docs/tools-reference.md](docs/tools-reference.md) | Full reference for all 15 tools and deferred built-ins |
 | [docs/configuration.md](docs/configuration.md) | CLI commands, `config.toml`, env vars, stdio config |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Error codes (`1005`, `1178`, `1280`), tunnels, OAuth fixes |
 | [docs/architecture.md](docs/architecture.md) | System topology, crate layout, concurrency, release matrix |
@@ -418,7 +430,7 @@ Yes. Run `laca update` (or `laca update --check` to check first) to upgrade with
 | [docs/tunneling.md](docs/tunneling.md) | Tailscale Funnel state machine, watchdog, Cloudflared |
 | [docs/rag-repomap-skills.md](docs/rag-repomap-skills.md) | Tree-sitter RepoMap, PageRank, BM25/RRF, RTK spillover |
 | [docs/security-model.md](docs/security-model.md) | Threat model, `is_strict_local_request`, `PathGuard` |
-| [docs/adr/README.md](docs/adr/README.md) | Architecture Decision Records (`ADR-0001` to `ADR-0012`) |
+| [docs/adr/README.md](docs/adr/README.md) | Architecture Decision Records (`ADR-0001` to `ADR-0018`) |
 | [CONTEXT.md](CONTEXT.md) | Canonical domain model and invariants |
 | [AGENTS.md](AGENTS.md) | Rules and workflows for AI coding agents |
 | [llms.txt](llms.txt) | Machine-readable index for AI search engines and LLMs |

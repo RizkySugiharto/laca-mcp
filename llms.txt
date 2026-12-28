@@ -1,6 +1,6 @@
 # LACA (Local Agentic Coding Assistant MCP)
 
-> A single-binary Rust Model Context Protocol (MCP) server that connects Gemini Web (gemini.google.com), ChatGPT Web (chatgpt.com), Claude Web (claude.ai), Grok Web (grok.com), and local stdio MCP clients directly to your computer using embedded OAuth 2.1, automated Tailscale Funnel (or Cloudflare Tunnel), native Tree-sitter RepoMap, local SKILL.md workflows, and a 13-tool hybrid batch coding harness.
+> A single-binary Rust Model Context Protocol (MCP) server that connects Gemini Web (gemini.google.com), ChatGPT Web (chatgpt.com), Claude Web (claude.ai), Grok Web (grok.com), and local stdio MCP clients directly to your computer using embedded OAuth 2.1, automated Tailscale Funnel (or Cloudflare Tunnel), native Tree-sitter RepoMap, local SKILL.md workflows, and a 15-tool hybrid batch & Code Mode coding harness.
 
 Repository: https://github.com/RizkySugiharto/laca-mcp
 License: PolyForm Noncommercial License 1.0.0 (personal, educational, research, and noncommercial community use only; commercial use prohibited)
@@ -8,12 +8,12 @@ License: PolyForm Noncommercial License 1.0.0 (personal, educational, research, 
 ## Start Here
 
 - [README.md](README.md): Beginner zero-to-working guide (Tailscale setup, install, Gemini Web, ChatGPT Web, Claude Web & Grok Web, `laca update`, FAQ, troubleshooting)
-- [docs/getting-started.md](docs/getting-started.md): Quick installation and 3-step interactive setup wizard
+- [docs/getting-started.md](docs/getting-started.md): Quick installation and 5-step interactive setup wizard (tunnel, confirmations, Node/Python check, recommended MCPs, start)
 - [docs/gemini-web-setup.md](docs/gemini-web-setup.md): Connecting Gemini Web via OAuth 2.1 DCR and Developer Mode
 - [docs/chatgpt-web-setup.md](docs/chatgpt-web-setup.md): Connecting ChatGPT Web via OAuth 2.1 DCR and Plugins
 - [docs/claude-web-setup.md](docs/claude-web-setup.md): Connecting Claude Web via OAuth 2.1 DCR and Plugins
 - [docs/grok-web-setup.md](docs/grok-web-setup.md): Connecting Grok Web via OAuth 2.1 DCR and Connect Apps
-- [docs/tools-reference.md](docs/tools-reference.md): Exact schemas, bounds, and safety annotations for all 13 tools (`Batch`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`, `Monitor`, `RepoMap`, `Skill`, `snip`, `ToolSearch`, `Agent`)
+- [docs/tools-reference.md](docs/tools-reference.md): Exact schemas, bounds, and safety annotations for all 15 tools (`Batch`, `McpBatch`, `McpScript`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`, `Monitor`, `RepoMap`, `Skill`, `snip`, `ToolSearch`, `Agent`)
 - [docs/configuration.md](docs/configuration.md): CLI subcommands, `config.toml`, environment variables, and local `stdio` integration
 - [docs/troubleshooting.md](docs/troubleshooting.md): Fixes for Gemini Web `case 1005`/`1178`/`1280`, Tailscale Funnel, and OAuth PIN errors
 
@@ -27,4 +27,4 @@ License: PolyForm Noncommercial License 1.0.0 (personal, educational, research, 
 - [docs/protocols-oauth-mcp.md](docs/protocols-oauth-mcp.md): Streamable HTTP (`2025-11-25`..`2025-03-26`), RFC 9728/8414/7591, PKCE S256, non-rotating refresh tokens
 - [docs/tunneling.md](docs/tunneling.md): Tailscale Funnel userspace state machine, watchdog, Cloudflared HTTP/2 fallback
 - [docs/rag-repomap-skills.md](docs/rag-repomap-skills.md): 8-language Tree-sitter RepoMap, IDF PageRank, Okapi BM25 + dense RRF, SKILL.md, RTK spillover
-- [docs/adr/README.md](docs/adr/README.md): Architecture Decision Records (`ADR-0001` through `ADR-0012`)
+- [docs/adr/README.md](docs/adr/README.md): Architecture Decision Records (`ADR-0001` through `ADR-0018`)

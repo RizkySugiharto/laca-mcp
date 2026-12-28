@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use console::style;
-use dialoguer::{Select, theme::ColorfulTheme};
+use dialoguer::Select;
 use laca::autostart;
 use laca::config::{AppConfig, default_data_dir};
 use laca::mcp::{http::build_router, stdio::run_stdio_server};
@@ -67,7 +67,7 @@ impl<S: tracing::Subscriber> Layer<S> for LogBufferLayer {
 #[command(
     name = "laca",
     version,
-    about = "Local Agentic Coding Assistant MCP — turn Gemini Web into a local Rust-powered coding agent with built-in OAuth 2.1 & Tailscale Funnel"
+    about = "Local Agentic Coding Assistant MCP - turn Gemini Web into a local Rust-powered coding agent with built-in OAuth 2.1 & Tailscale Funnel"
 )]
 struct Cli {
     /// Override data directory (default: ~/.laca or %APPDATA%\laca)
@@ -148,6 +148,15 @@ enum Commands {
         #[arg(long, short = 'q')]
         query: Option<String>,
     },
+    /// Inspect LACA's own MCP info, all 15 tools, deferred built-ins, and cached downstream MCP tool schemas
+    Tools {
+        /// Filter to a specific source/server: laca | builtin | <server-name>
+        #[arg(long)]
+        server: Option<String>,
+        /// Output full JSON catalog including input schemas and server instructions
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage OS login autostart
     Autostart {
         /// Action: enable | disable | status
@@ -158,6 +167,9 @@ enum Commands {
         /// Only check if a newer stable version is available (do not modify binaries)
         #[arg(long)]
         check: bool,
+        /// Dismiss CLI/dashboard reminder for the cached latest (or --version) release
+        #[arg(long)]
+        dismiss: bool,
         /// Target a specific release tag/version (e.g. 0.3.0 or v0.3.0) to pin or downgrade
         #[arg(long)]
         version: Option<String>,
@@ -190,7 +202,7 @@ async fn main() -> Result<()> {
     laca::update::cleanup_old_binaries();
     let cli = Cli::parse();
 
-    // Stdio mode MUST keep stdout clean for JSON-RPC — send all logs to stderr
+    // Stdio mode MUST keep stdout clean for JSON-RPC - send all logs to stderr
     // and mirror events into the bounded in-memory log buffer for the loopback dashboard.
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let fmt_layer = tracing_subscriber::fmt::layer()
@@ -305,14 +317,10 @@ async fn main() -> Result<()> {
                 println!("Static OAuth ID:    {client_id}");
                 println!("Static OAuth Sec:   [hidden - view in loopback dashboard]");
             }
-            if let Some(upd) = laca::update::load_cached_update_info(&data_dir)
-                && upd.update_available
-            {
-                println!(
-                    "Update available:   v{} (run `laca update`)",
-                    upd.latest_version
-                );
-            }
+            laca::update::print_cli_update_reminder(
+                &data_dir,
+                cfg.update.effective_check_interval_minutes(),
+            );
             println!("Local Skills:       {}", all_skills.all().len());
             println!(
                 "Downstream MCPs:    {:?}",
@@ -362,8 +370,22 @@ async fn main() -> Result<()> {
                 Ok(())
             }
         },
+        Commands::Tools { server, json } => {
+            let cfg = AppConfig::load_or_default(&data_dir)?;
+            let interval = cfg.update.effective_check_interval_minutes();
+            let state = AppState::build(data_dir.clone(), cfg)?;
+            let catalog = laca::tools::build_tools_catalog(&state, "stdio / Streamable HTTP", server.as_deref());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&catalog)?);
+            } else {
+                print_tools_catalog_cli(&catalog);
+                laca::update::print_cli_update_reminder(&data_dir, interval);
+            }
+            Ok(())
+        }
         Commands::Update {
             check,
+            dismiss,
             version,
             yes,
             source,
@@ -373,6 +395,7 @@ async fn main() -> Result<()> {
                 &data_dir,
                 laca::update::UpdateOptions {
                     check_only: check,
+                    dismiss,
                     target_version: version,
                     yes,
                     source,
@@ -407,6 +430,7 @@ async fn run_recommend_command(
     non_interactive: bool,
 ) -> Result<()> {
     let mut cfg = AppConfig::load_or_default(&data_dir)?;
+    laca::update::print_cli_update_reminder(&data_dir, cfg.update.effective_check_interval_minutes());
     if list {
         laca::recommendations::print_recommendations_list(&cfg);
         return Ok(());
@@ -424,20 +448,20 @@ async fn run_recommend_command(
 
     println!(
         "\n{}",
-        style("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━").dim()
+        style("------------------------------------------------------------").dim()
     );
     println!(
         "  {} {}",
         style("LACA").bold().cyan(),
-        style("— Recommended Downstream MCP Servers").bold()
+        style("- Recommended Downstream MCP Servers").bold()
     );
     println!(
         "  {}",
-        style("Use ↑/↓ to move  |  Space to select  |  Enter to submit  |  Esc to cancel").dim()
+        style("Use Up/Down to move  |  Space to select  |  Enter to submit  |  Esc to cancel").dim()
     );
     println!(
         "{}\n",
-        style("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━").dim()
+        style("------------------------------------------------------------").dim()
     );
 
     let outcome = laca::recommendations::run_recommendations_flow(
@@ -454,15 +478,15 @@ async fn run_recommend_command(
         cfg.save(&data_dir)?;
         println!(
             "\n  {} Saved updated MCP recommendations to {}",
-            style("✔").green().bold(),
+            style("[OK]").green().bold(),
             laca::config::config_path(&data_dir).display()
         );
         println!(
             "  {} Restart `laca start` (or click Refresh MCPs in the dashboard) to load changes.\n",
-            style("•").dim()
+            style("-").dim()
         );
     } else {
-        println!("\n  {} No changes made to config.toml.\n", style("•").dim());
+        println!("\n  {} No changes made to config.toml.\n", style("-").dim());
     }
     Ok(())
 }
@@ -477,25 +501,26 @@ async fn run_setup_wizard(
     no_start: bool,
 ) -> Result<()> {
     let mut cfg = AppConfig::load_or_default(&data_dir)?;
+    laca::update::print_cli_update_reminder(&data_dir, cfg.update.effective_check_interval_minutes());
     let prev_trust = cfg.security.trust_annotations;
     let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
 
     println!(
         "\n{}",
-        style("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━").dim()
+        style("------------------------------------------------------------").dim()
     );
     println!(
         "  {} {}",
         style("LACA").bold().cyan(),
-        style("— Local Agentic Coding Assistant MCP Setup").bold()
+        style("- Local Agentic Coding Assistant MCP Setup").bold()
     );
     println!(
         "  {}",
-        style("Filesystem access: any local directory  |  Use ↑/↓, Space & Enter to choose").dim()
+        style("Filesystem access: any local directory  |  Use Up/Down, Space & Enter to choose").dim()
     );
     println!(
         "{}\n",
-        style("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━").dim()
+        style("------------------------------------------------------------").dim()
     );
 
     let (start_now, rec_outcome, runtime_outcome) = if non_interactive || !is_tty {
@@ -518,13 +543,13 @@ async fn run_setup_wizard(
         };
         (!no_start, rec_outcome, runtime_outcome)
     } else {
-        let theme = ColorfulTheme::default();
+        let theme = laca::cli_prompt_theme();
 
         // 1. Tunnel provider selection
         let tunnel_options = [
-            "Tailscale Funnel  — stable *.ts.net HTTPS URL, auto-setup (Recommended)",
-            "Cloudflare Tunnel — ephemeral trycloudflare.com URL, no account needed",
-            "None              — local-only HTTP server (no public tunnel)",
+            "Tailscale Funnel  - stable *.ts.net HTTPS URL, auto-setup (Recommended)",
+            "Cloudflare Tunnel - ephemeral trycloudflare.com URL, no account needed",
+            "None              - local-only HTTP server (no public tunnel)",
         ];
         let tunnel_values = ["tailscale", "cloudflared", "none"];
         let default_tunnel_idx = match cfg.tunnel.provider.to_lowercase().as_str() {
@@ -549,7 +574,7 @@ async fn run_setup_wizard(
         if cfg.tunnel.provider == "tailscale" {
             println!(
                 "\n  {} Preparing Tailscale automatically (package-manager-first)...",
-                style("•").cyan().bold()
+                style("-").cyan().bold()
             );
             if let Err(err) =
                 laca::tunnel::tailscale::prepare_tailscale_for_setup(&data_dir, &cfg).await
@@ -562,7 +587,7 @@ async fn run_setup_wizard(
                 );
                 println!(
                     "  {} Continuing setup. Retry on `laca start` or switch to `cloudflared`.\n",
-                    style("•").dim()
+                    style("-").dim()
                 );
             } else {
                 println!();
@@ -571,8 +596,8 @@ async fn run_setup_wizard(
 
         // 2. Relax Gemini Web confirmation popups selection
         let confirm_options = [
-            "No  — Ask confirmation in Gemini Web for edits & shell commands (Recommended)",
-            "Yes — Relax confirmation popups (auto-run mode for personal machine)",
+            "No  - Ask confirmation in Gemini Web for edits & shell commands (Recommended)",
+            "Yes - Relax confirmation popups (auto-run mode for personal machine)",
         ];
         let default_confirm_idx = usize::from(cfg.security.trust_annotations);
 
@@ -592,7 +617,7 @@ async fn run_setup_wizard(
         let runtime_outcome =
             laca::recommendations::ensure_script_runtimes_for_setup(true, cli_yes).await?;
 
-        // 4. Recommended downstream MCP servers (MultiSelect: ↑/↓ move, Space select, Enter submit)
+        // 4. Recommended downstream MCP servers (MultiSelect: Up/Down move, Space select, Enter submit)
         println!();
         let rec_outcome = laca::recommendations::run_recommendations_flow(
             &mut cfg,
@@ -610,8 +635,8 @@ async fn run_setup_wizard(
             false
         } else {
             let start_options = [
-                "Yes — Start server & tunnel now (Recommended)",
-                "No  — Save config and exit (run `laca start` later)",
+                "Yes - Start server & tunnel now (Recommended)",
+                "No  - Save config and exit (run `laca start` later)",
             ];
             let Some(start_idx) = Select::with_theme(&theme)
                 .with_prompt("Start server & tunnel now?")
@@ -632,17 +657,17 @@ async fn run_setup_wizard(
     println!();
     println!(
         "  {} Saved config to {}",
-        style("✔").green().bold(),
+        style("[OK]").green().bold(),
         laca::config::config_path(&data_dir).display()
     );
     println!(
         "  {} Tunnel provider:   {}",
-        style("•").dim(),
+        style("-").dim(),
         style(&cfg.tunnel.provider).bold()
     );
     println!(
         "  {} Gemini confirms:   {}",
-        style("•").dim(),
+        style("-").dim(),
         if cfg.security.trust_annotations {
             style("relaxed (auto-run)").yellow().bold()
         } else {
@@ -651,12 +676,12 @@ async fn run_setup_wizard(
     );
     println!(
         "  {} Filesystem access: {}",
-        style("•").dim(),
+        style("-").dim(),
         style("any directory (full local access)").bold()
     );
     println!(
         "  {} Script runtimes:   Node.js={}  Python={}",
-        style("•").dim(),
+        style("-").dim(),
         if runtime_outcome.node_ok {
             style("ready").green().bold()
         } else {
@@ -671,14 +696,14 @@ async fn run_setup_wizard(
     if !rec_outcome.added_or_updated.is_empty() {
         println!(
             "  {} Recommended MCPs:  {}",
-            style("•").dim(),
+            style("-").dim(),
             style(rec_outcome.added_or_updated.join(", ")).green().bold()
         );
     }
     if !rec_outcome.removed.is_empty() {
         println!(
             "  {} Removed MCPs:      {}",
-            style("•").dim(),
+            style("-").dim(),
             style(rec_outcome.removed.join(", ")).yellow()
         );
     }
@@ -710,6 +735,7 @@ async fn run_http_server(data_dir: PathBuf, cfg: AppConfig, open_ui: bool) -> Re
     let host = cfg.server.host.clone();
     let port = cfg.server.port;
     let check_updates = cfg.update.check_on_startup;
+    let check_interval_minutes = cfg.update.effective_check_interval_minutes();
     let state = AppState::build(data_dir.clone(), cfg)?;
 
     let addr: SocketAddr = format!("{host}:{port}")
@@ -725,19 +751,14 @@ async fn run_http_server(data_dir: PathBuf, cfg: AppConfig, open_ui: bool) -> Re
     println!("\nLACA MCP server started.");
     println!("  Dashboard URL:           {local_dashboard}");
     println!("  Local MCP URL:           http://{host}:{port}/mcp");
-    if let Some(upd) = laca::update::load_cached_update_info(&data_dir)
-        && upd.update_available
-    {
-        println!(
-            "  Update available:        v{} -> v{} (run `laca update`)",
-            upd.current_version, upd.latest_version
-        );
-    }
-    let update_repo = std::env::var("LACA_REPO")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| laca::update::DEFAULT_REPO.to_string());
-    laca::update::spawn_passive_update_check(data_dir, update_repo, check_updates);
+    laca::update::print_cli_update_reminder(&data_dir, check_interval_minutes);
+    let update_repo = laca::update::configured_repo();
+    laca::update::spawn_periodic_update_check(
+        data_dir,
+        update_repo,
+        check_updates,
+        check_interval_minutes,
+    );
     println!(
         "  Filesystem access:       Any directory (starting CWD: {})",
         state.default_cwd.display()
@@ -787,19 +808,126 @@ async fn run_http_server(data_dir: PathBuf, cfg: AppConfig, open_ui: bool) -> Re
         let _ = open::that(&local_dashboard);
     }
 
+    let restart_notify = state.restart_notify.clone();
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown_or_restart_signal(restart_notify))
     .await?;
+
+    if state.restart_requested.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        match std::env::current_exe() {
+            Ok(exe) => {
+                let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+                match std::process::Command::new(&exe).args(&args).spawn() {
+                    Ok(_) => {
+                        println!("Respawned updated LACA process ({}).", exe.display());
+                    }
+                    Err(err) => {
+                        eprintln!("Auto-restart failed ({err}). Restart required - run `laca start`.");
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("Auto-restart failed to locate executable ({err}). Restart required - run `laca start`.");
+            }
+        }
+    }
 
     Ok(())
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    println!("\nShutting down LACA MCP server...");
+async fn shutdown_or_restart_signal(restart_notify: std::sync::Arc<tokio::sync::Notify>) {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            println!("\nShutting down LACA MCP server...");
+        }
+        _ = restart_notify.notified() => {
+            println!("\nRestarting LACA MCP server after update...");
+        }
+    }
+}
+
+fn print_tools_catalog_cli(cat: &laca::tools::ToolsCatalog) {
+    let info = &cat.laca_server;
+    println!("=== LACA (This Server) ===");
+    println!("  Server Name:   {}", info.server_name);
+    println!("  Version:       v{}", info.version);
+    println!("  Transport:     {}", info.transport);
+    println!(
+        "  Tool Counts:   {} top-level + {} built-in + {} downstream ({} server(s))",
+        info.laca_tools_count,
+        info.builtin_tools_count,
+        info.downstream_tools_count,
+        info.downstream_servers_count
+    );
+    println!(
+        "  Confirmations: {}",
+        if info.trust_annotations {
+            "relaxed (auto-run mode)"
+        } else {
+            "standard (confirm edits & shell)"
+        }
+    );
+    println!("  Default Shell: {}", info.default_shell);
+    println!("  Starting CWD:  {}", info.default_cwd);
+    if !cat.laca_tools.is_empty() {
+        println!("\n--- LACA Top-Level Tools ({}) ---", cat.laca_tools.len());
+        for t in &cat.laca_tools {
+            let desc = t.description.lines().next().unwrap_or("");
+            let short = if desc.chars().count() > 88 {
+                let s: String = desc.chars().take(85).collect();
+                format!("{s}...")
+            } else {
+                desc.to_string()
+            };
+            println!(
+                "  - {:<16} params={:<2} (req={}) [{}] {}",
+                t.name, t.param_count, t.required_count, t.state, short
+            );
+        }
+    }
+    if !cat.builtin_tools.is_empty() {
+        println!("\n--- Deferred Built-in Tools ({}) ---", cat.builtin_tools.len());
+        for t in &cat.builtin_tools {
+            let desc = t.description.lines().next().unwrap_or("");
+            let short = if desc.chars().count() > 84 {
+                let s: String = desc.chars().take(81).collect();
+                format!("{s}...")
+            } else {
+                desc.to_string()
+            };
+            println!(
+                "  - {:<22} params={:<2} (req={}) [{}] {}",
+                t.full_name, t.param_count, t.required_count, t.state, short
+            );
+        }
+    }
+    for ds in &cat.downstream_servers {
+        println!(
+            "\n--- Downstream MCP: {} ({}, {} tool(s)) ---",
+            ds.status.name, ds.status.state, ds.tools.len()
+        );
+        if ds.tools.is_empty() {
+            println!("  (Not yet discovered - start or refresh this MCP to cache schemas)");
+        } else {
+            for t in &ds.tools {
+                let desc = t.description.lines().next().unwrap_or("");
+                let short = if desc.chars().count() > 78 {
+                    let s: String = desc.chars().take(75).collect();
+                    format!("{s}...")
+                } else {
+                    desc.to_string()
+                };
+                println!(
+                    "  - {:<26} params={:<2} [{}] {}",
+                    t.name, t.param_count, t.state, short
+                );
+            }
+        }
+    }
 }
 
 fn redact_sensitive_text(input: &str) -> String {

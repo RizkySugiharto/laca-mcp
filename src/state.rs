@@ -514,6 +514,9 @@ pub struct AppState {
     next_event_id: AtomicU64,
     call_budgets: RwLock<HashMap<String, CallBudgetState>>,
     pub logs: Arc<LogBuffer>,
+    pub update_job: Arc<RwLock<Option<crate::update::UpdateJobStatus>>>,
+    pub restart_requested: Arc<std::sync::atomic::AtomicBool>,
+    pub restart_notify: Arc<tokio::sync::Notify>,
     pub started_at: DateTime<Utc>,
 }
 
@@ -599,6 +602,9 @@ impl AppState {
             call_budgets: RwLock::new(HashMap::new()),
             logs: global_log_buffer(),
             started_at: Utc::now(),
+            update_job: Arc::new(RwLock::new(None)),
+            restart_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            restart_notify: Arc::new(tokio::sync::Notify::new()),
         }))
     }
 

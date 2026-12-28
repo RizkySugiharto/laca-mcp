@@ -12,7 +12,7 @@ Local machine owners running `laca` (`local-agentic-coding-assistant-mcp`) to br
 
 ## Product Purpose
 
-Provide a loopback-only operational control plane (`/`), an OAuth 2.1 PIN consent screen (`/oauth/authorize`), and clear OAuth error pages directly from the single-binary Rust MCP server. Success means the local owner can immediately copy the active tunnel MCP URL, verify and rotate the 6-digit Approval PIN, monitor live MCP/OAuth requests, inspect loaded skills, background tasks, session CWDs, downstream MCPs, and revoke tokens with zero friction and zero external backend complexity.
+Provide a loopback-only operational control plane (`/`), an OAuth 2.1 PIN consent screen (`/oauth/authorize`), and clear OAuth error pages directly from the single-binary Rust MCP server. Success means the local owner can immediately copy the active tunnel MCP URL, verify and rotate the 6-digit Approval PIN, monitor live MCP/OAuth requests, inspect loaded skills, LACA's own MCP metadata and tool schemas alongside downstream MCP tools, background tasks, session CWDs, update status with one-click self-update, and revoke tokens with zero friction and zero external backend complexity.
 
 ## Positioning
 

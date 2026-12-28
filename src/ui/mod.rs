@@ -78,7 +78,11 @@ pub async fn api_local_status(
     let static_creds = state.oauth.static_client_credentials();
     let events = state.recent_events();
     let tasks = state.bg_tasks.list();
-    let update = crate::update::load_cached_update_info(&state.data_dir);
+    let update_interval = cfg.update.effective_check_interval_minutes();
+    let update = crate::update::load_cached_update_info_with_interval(&state.data_dir, update_interval);
+    let update_job = state.update_job.read().clone();
+    let laca_tools_count = crate::tools::list_tool_definitions(cfg.security.trust_annotations).len();
+    let builtin_tools_count = crate::tools::tool_search::deferred_builtin_definitions(cfg.security.trust_annotations).len();
     let allowed_paths: Vec<Value> = state
         .guard
         .read()
@@ -102,6 +106,12 @@ pub async fn api_local_status(
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "update": update,
+        "update_job": update_job,
+        "update_check_interval_minutes": update_interval,
+        "install_channel": crate::update::current_install_channel().as_id(),
+        "install_channel_label": crate::update::current_install_channel().label(),
+        "laca_tools_count": laca_tools_count,
+        "builtin_tools_count": builtin_tools_count,
         "server_name": cfg.server.server_name,
         "local_url": format!("http://{}:{}/mcp", cfg.server.host, cfg.server.port),
         "tunnel": tunnel,
@@ -126,6 +136,208 @@ pub async fn api_local_status(
         "events": events,
     }))
     .into_response()
+}
+
+
+#[derive(Debug, Deserialize)]
+pub struct ToolsQuery {
+    pub server: Option<String>,
+}
+
+pub async fn api_local_tools(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<ToolsQuery>,
+) -> Response {
+    if let Err(r) = require_loopback(peer, &headers) {
+        return r;
+    }
+    let catalog = crate::tools::build_tools_catalog(
+        &state,
+        "Streamable HTTP",
+        q.server.as_deref(),
+    );
+    Json(catalog).into_response()
+}
+
+pub async fn api_update_status(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_loopback(peer, &headers) {
+        return r;
+    }
+    let cfg = state.config.read().clone();
+    let interval = cfg.update.effective_check_interval_minutes();
+    let info = crate::update::load_cached_update_info_with_interval(&state.data_dir, interval);
+    let job = state.update_job.read().clone();
+    Json(json!({
+        "ok": true,
+        "update": info,
+        "update_job": job,
+        "install_channel": crate::update::current_install_channel().as_id(),
+        "install_channel_label": crate::update::current_install_channel().label(),
+    }))
+    .into_response()
+}
+
+pub async fn api_update_check(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_loopback(peer, &headers) {
+        return r;
+    }
+    let interval = state.config.read().update.effective_check_interval_minutes();
+    let repo = crate::update::configured_repo();
+    match crate::update::check_for_updates_now(&state.data_dir, &repo, interval, false).await {
+        Ok(info) => {
+            state.record_event(
+                "update.check",
+                format!(
+                    "Checked GitHub Releases: current v{}, latest v{}{}",
+                    info.current_version,
+                    info.latest_version,
+                    if info.update_available { " (update available)" } else { " (up to date)" }
+                ),
+                None,
+                None,
+                false,
+            );
+            Json(json!({ "ok": true, "update": info })).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateDismissRequest {
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub clear: bool,
+}
+
+pub async fn api_update_dismiss(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Option<Json<UpdateDismissRequest>>,
+) -> Response {
+    if let Err(r) = require_loopback(peer, &headers) {
+        return r;
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let interval = state.config.read().update.effective_check_interval_minutes();
+    match crate::update::dismiss_update_version(
+        &state.data_dir,
+        req.version.as_deref(),
+        req.clear,
+        interval,
+    ) {
+        Ok(info) => Json(json!({ "ok": true, "update": info })).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateApplyRequest {
+    #[serde(default)]
+    pub auto_restart: Option<bool>,
+    #[serde(default)]
+    pub force_github: bool,
+    #[serde(default)]
+    pub target_version: Option<String>,
+}
+
+pub async fn api_update_apply(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Option<Json<UpdateApplyRequest>>,
+) -> Response {
+    if let Err(r) = require_loopback(peer, &headers) {
+        return r;
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let channel = crate::update::current_install_channel();
+    let default_restart = req.force_github || channel == crate::update::InstallChannel::Standalone;
+    let auto_restart = req.auto_restart.unwrap_or(default_restart);
+    let source_label = if req.force_github { "github" } else { channel.as_id() };
+
+    let initial_job = crate::update::UpdateJobStatus::new(
+        channel,
+        source_label,
+        auto_restart,
+        req.target_version.clone(),
+    );
+    {
+        let mut slot = state.update_job.write();
+        if let Some(ref cur) = *slot
+            && cur.active
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": "An update job is already in progress.",
+                    "update_job": cur,
+                })),
+            )
+                .into_response();
+        }
+        *slot = Some(initial_job.clone());
+    }
+
+    state.record_event(
+        "update.start",
+        format!(
+            "Self-update started (channel: {}, auto_restart: {})",
+            source_label, auto_restart
+        ),
+        None,
+        None,
+        false,
+    );
+
+    let data_dir = state.data_dir.clone();
+    let repo = crate::update::configured_repo();
+    let job_slot = state.update_job.clone();
+    let restart_requested = state.restart_requested.clone();
+    let restart_notify = state.restart_notify.clone();
+    let target_ver = req.target_version.clone();
+    let force_gh = req.force_github;
+
+    tokio::spawn(async move {
+        crate::update::run_self_update_job(
+            data_dir,
+            repo,
+            target_ver,
+            force_gh,
+            auto_restart,
+            job_slot,
+            restart_requested,
+            restart_notify,
+        )
+        .await;
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "ok": true, "update_job": initial_job })),
+    )
+        .into_response()
 }
 
 pub async fn api_local_logs(
@@ -1439,6 +1651,7 @@ h1 {{
     }}
   }});
 }})();
+
 </script>
 </body>
 </html>"##,
@@ -3225,6 +3438,98 @@ tbody td {
   .brand-sub { display: none; }
   .modal-actions { grid-template-columns: 1fr; }
 }
+
+/* ---- v0.6.0: Version pill, rich update banner, LACA self card, Tools Explorer & Modals ---- */
+.modal-card-wide { max-width: 960px; width: min(960px, 95vw); padding: 0; overflow: hidden; display: flex; flex-direction: column; max-height: 90vh; }
+.modal-upd-info { max-width: 600px; width: min(600px, 94vw); padding: 0; overflow: hidden; display: flex; flex-direction: column; max-height: 88vh; }
+.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; background: var(--bg-inset); border-bottom: 1px solid var(--line-strong); }
+.modal-body { padding: 16px 18px; background: var(--bg-panel); overflow-y: auto; }
+.version-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  min-height: 30px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-inset);
+  color: var(--fg-muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.version-pill:hover { border-color: var(--fg); color: var(--fg); }
+.version-pill.has-update { border-color: var(--accent); background: #231409; color: var(--accent); }
+.version-pill.has-update:hover { background: var(--accent); color: var(--accent-ink); }
+.version-pill-dot { width: 6px; height: 6px; background: currentColor; flex-shrink: 0; }
+.update-banner-v2 {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 14px 18px; margin-bottom: 16px;
+  background: #1d120a; border: 1px solid var(--accent); border-left: 4px solid var(--accent);
+}
+.update-banner-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.update-banner-info { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.update-banner-title { font-weight: 600; font-size: 14px; color: var(--fg); }
+.update-cmd-chip {
+  font-family: var(--mono); font-size: 11.5px; padding: 4px 8px;
+  background: var(--bg-inset); border: 1px solid var(--line-strong); color: var(--accent);
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.update-notes-details { border-top: 1px solid #3a2414; padding-top: 8px; }
+.update-notes-details summary { cursor: pointer; font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--fg-muted); }
+.update-notes-pre {
+  margin: 8px 0 0; padding: 10px 12px; background: var(--bg-inset); border: 1px solid var(--line);
+  color: var(--fg-muted); font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+  white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow-y: auto;
+}
+.laca-self-card { border-bottom: 1px solid var(--line); padding: 16px 18px; background: var(--bg-inset); }
+.laca-self-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 12px; }
+.laca-self-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.laca-self-title strong { font-size: 14px; letter-spacing: 0.02em; }
+.laca-self-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; }
+.laca-meta-cell { border: 1px solid var(--line); background: var(--bg-panel); padding: 8px 10px; min-width: 0; }
+.laca-meta-k { font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--fg-dim); margin-bottom: 4px; }
+.laca-meta-v { font-family: var(--mono); font-size: 12px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.instructions-box {
+  margin-top: 10px; border: 1px solid var(--line); background: #070707; padding: 10px 12px;
+  font-family: var(--mono); font-size: 11.5px; line-height: 1.5; color: var(--fg-muted);
+  white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow-y: auto;
+}
+.filter-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 10px 18px; border-bottom: 1px solid var(--line); background: var(--bg-panel); }
+.chip-btn {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; min-height: 30px;
+  background: var(--bg-inset); border: 1px solid var(--line-strong); color: var(--fg-muted);
+  font-family: var(--mono); font-size: 11px; cursor: pointer;
+}
+.chip-btn:hover { border-color: var(--fg); color: var(--fg); }
+.chip-btn.is-active { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 700; }
+.tools-meta-strip { padding: 10px 18px; border-bottom: 1px solid var(--line); background: #111111; display: flex; flex-direction: column; gap: 8px; }
+.tools-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-family: var(--mono); font-size: 11.5px; color: var(--fg-muted); }
+.tbl-tools { table-layout: fixed; width: 100%; }
+.tbl-params { table-layout: fixed; width: 100%; margin-top: 8px; }
+.tool-subname { display: block; font-family: var(--mono); font-size: 10.5px; color: var(--fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge-row { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.mini-tag {
+  display: inline-flex; align-items: center; padding: 1px 5px; border: 1px solid var(--line-strong);
+  font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em;
+  color: var(--fg-muted); background: var(--bg-inset);
+}
+.mini-tag.ok { border-color: var(--ok-line); background: var(--ok-bg); color: var(--ok); }
+.mini-tag.warn { border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn); }
+.mini-tag.err { border-color: var(--err-line); background: var(--err-bg); color: var(--err); }
+.mini-tag.accent { border-color: var(--accent); background: #231409; color: var(--accent); }
+.update-log-box {
+  margin-top: 10px; padding: 10px 12px; background: #070707; border: 1px solid var(--line);
+  font-family: var(--mono); font-size: 11.5px; line-height: 1.5; color: var(--fg-muted);
+  max-height: 220px; overflow-y: auto; white-space: pre-wrap; word-break: break-word;
+}
+.checkbox-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; color: var(--fg); cursor: pointer; }
+.checkbox-row input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; }
+@media (max-width: 768px) { .version-pill, .chip-btn { min-height: 44px; } .update-banner-v2 { padding: 12px 14px; } }
+
 </style>
 </head>
 <body>
@@ -3243,7 +3548,7 @@ tbody td {
       </span>
     </a>
     <div class="topbar-right">
-      <span id="meta-version" class="top-meta">V--</span>
+      <button id="meta-version" class="version-pill" type="button" aria-haspopup="dialog" aria-label="Version and update status">V--</button>
       <span id="tunnel-badge" class="tag">loading</span>
     </div>
   </div>
@@ -3254,12 +3559,24 @@ tbody td {
     <span id="sync-error-msg">Unable to reach /api/local/status.</span>
     <button class="btn" type="button" id="btn-retry-sync">Retry</button>
   </div>
-  <div id="update-banner" class="status-banner hidden" role="status">
-    <span id="update-banner-msg">A newer stable version of laca is available.</span>
-    <div class="copy-bar-actions">
-      <a id="update-release-link" class="btn" href="https://github.com/RizkySugiharto/laca-mcp/releases/latest" target="_blank" rel="noreferrer">Release notes</a>
-      <button class="btn btn-primary" type="button" id="btn-copy-update-cmd">Copy update cmd</button>
+  <div id="update-banner" class="update-banner-v2 hidden" role="status" aria-live="polite">
+    <div class="update-banner-top">
+      <div class="update-banner-info">
+        <span class="tag warn" id="update-banner-tag">Update</span>
+        <span class="update-banner-title" id="update-banner-msg">A newer stable version of laca is available.</span>
+        <code class="update-cmd-chip" id="update-banner-cmd" title="Upgrade command">laca update</code>
+      </div>
+      <div class="copy-bar-actions">
+        <button class="btn btn-primary" type="button" id="btn-open-update-apply">Update Now</button>
+        <button class="btn" type="button" id="btn-copy-update-cmd">Copy Cmd</button>
+        <a id="update-release-link" class="btn" href="https://github.com/RizkySugiharto/laca-mcp/releases/latest" target="_blank" rel="noreferrer">Releases</a>
+        <button class="btn btn-muted" type="button" id="btn-dismiss-update">Dismiss</button>
+      </div>
     </div>
+    <details id="update-banner-notes-wrap" class="update-notes-details hidden">
+      <summary>Release notes summary</summary>
+      <pre id="update-banner-notes" class="update-notes-pre"></pre>
+    </details>
   </div>
   <section class="hero-grid" aria-label="Connection and Approval PIN">
     <div class="hero-main">
@@ -3372,6 +3689,9 @@ tbody td {
         </button>
         <button class="tab-btn" role="tab" type="button" id="tab-tasks" aria-selected="false" data-tab="tasks">
           Tasks &amp; Sessions <span class="tab-count" id="count-tasks">0</span>
+        </button>
+        <button class="tab-btn" role="tab" type="button" id="tab-tools" aria-selected="false" data-tab="tools">
+          Tools <span class="tab-count" id="count-tools">0</span>
         </button>
         <button class="tab-btn" role="tab" type="button" id="tab-clients" aria-selected="false" data-tab="clients">
           OAuth &amp; MCPs <span class="tab-count" id="count-clients">0</span>
@@ -3490,8 +3810,66 @@ tbody td {
       </div>
     </div>
 
+    <!-- TOOLS EXPLORER TAB -->
+    <div id="panel-tools" class="panel-body hidden" role="tabpanel" aria-labelledby="tab-tools">
+      <div class="panel-toolbar">
+        <span class="panel-toolbar-note" id="tools-note">LACA tools, deferred built-ins, and cached/live downstream MCP tool schemas.</span>
+        <div class="panel-actions">
+          <button class="btn" type="button" id="btn-refresh-tools">Refresh Tools</button>
+        </div>
+      </div>
+      <div class="filter-chips" id="tools-filter-chips" role="group" aria-label="Filter tools by server"></div>
+      <div id="tools-meta-strip" class="tools-meta-strip hidden"></div>
+      <div class="table-scroll">
+        <table class="tbl-tools">
+          <colgroup>
+            <col style="width:24%;" />
+            <col style="width:13%;" />
+            <col style="width:33%;" />
+            <col style="width:8%;" />
+            <col style="width:22%;" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>Tool</th>
+              <th>Source</th>
+              <th>Description</th>
+              <th>Params</th>
+              <th>Flags / State</th>
+            </tr>
+          </thead>
+          <tbody id="tools-body"></tbody>
+        </table>
+      </div>
+      <div id="tools-empty" class="empty-state hidden">
+        <strong>No tools match the current filter</strong>
+        <span>Try clearing your search, choosing another server chip, or refreshing downstream MCP schemas.</span>
+      </div>
+    </div>
+
     <!-- OAUTH & DOWNSTREAM MCPS TAB -->
     <div id="panel-clients" class="panel-body hidden" role="tabpanel" aria-labelledby="tab-clients">
+      <div class="laca-self-card" id="laca-self-card">
+        <div class="laca-self-head">
+          <div class="laca-self-title">
+            <strong>LACA (This Server)</strong>
+            <span class="tag ok" id="laca-self-version">v--</span>
+            <span class="tag plain" id="laca-self-transport">Streamable HTTP</span>
+          </div>
+          <div class="panel-actions">
+            <button class="btn btn-compact" type="button" id="btn-toggle-laca-instr">Show Instructions</button>
+            <button class="btn btn-compact btn-primary" type="button" id="btn-view-laca-tools">View Tools</button>
+          </div>
+        </div>
+        <div class="laca-self-grid" id="laca-self-grid">
+          <div class="laca-meta-cell"><div class="laca-meta-k">Server Name</div><div class="laca-meta-v" id="laca-meta-name">--</div></div>
+          <div class="laca-meta-cell"><div class="laca-meta-k">Tool Surface</div><div class="laca-meta-v" id="laca-meta-counts">--</div></div>
+          <div class="laca-meta-cell"><div class="laca-meta-k">Confirmations</div><div class="laca-meta-v" id="laca-meta-trust">--</div></div>
+          <div class="laca-meta-cell"><div class="laca-meta-k">Default Shell</div><div class="laca-meta-v" id="laca-meta-shell">--</div></div>
+          <div class="laca-meta-cell"><div class="laca-meta-k">Starting CWD</div><div class="laca-meta-v" id="laca-meta-cwd">--</div></div>
+        </div>
+        <pre class="instructions-box hidden" id="laca-self-instructions"></pre>
+      </div>
       <div class="panel-toolbar">
         <span class="panel-toolbar-note">Downstream MCP servers managed by DownstreamMcpHub.</span>
         <div class="panel-actions">
@@ -3676,6 +4054,140 @@ tbody td {
         <button class="chip-btn" type="button" id="btn-logs-autoscroll" aria-pressed="true">Auto-scroll: On</button>
         <button class="btn" type="button" id="btn-logs-clear">Clear View</button>
         <button class="btn btn-primary" type="button" id="btn-logs-copy">Copy Logs</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+
+<!-- TOOL DETAIL MODAL -->
+<div id="tool-detail-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="tool-detail-title">
+  <div class="modal modal-card-wide">
+    <div class="modal-head">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0;">
+        <h2 id="tool-detail-title" class="td-mono" style="margin:0;font-size:15px;">Tool</h2>
+        <span class="tag plain" id="tool-detail-source">--</span>
+        <span class="tag plain" id="tool-detail-state">--</span>
+      </div>
+      <button class="btn btn-compact" type="button" id="btn-close-tool-detail">Close</button>
+    </div>
+    <div class="modal-body" style="max-height:72vh;overflow-y:auto;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+        <code id="tool-detail-fullname" class="td-mono" style="color:var(--accent);font-size:12px;">--</code>
+        <div class="copy-bar-actions">
+          <button class="btn btn-compact" type="button" id="btn-copy-tool-name">Copy Name</button>
+          <button class="btn btn-compact hidden" type="button" id="btn-copy-tool-fullname">Copy Full Name</button>
+          <button class="btn btn-compact btn-primary" type="button" id="btn-copy-tool-schema">Copy Schema</button>
+        </div>
+      </div>
+      <p id="tool-detail-desc" style="margin:0 0 12px;line-height:1.55;color:var(--fg);font-size:13px;white-space:pre-wrap;"></p>
+      <div id="tool-detail-annotations" class="badge-row" style="margin-bottom:12px;"></div>
+      <div style="font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:var(--fg-dim);margin-bottom:6px;">Parameters</div>
+      <div class="table-scroll" id="tool-detail-params-wrap">
+        <table class="tbl-params">
+          <colgroup>
+            <col style="width:18%;" />
+            <col style="width:13%;" />
+            <col style="width:8%;" />
+            <col style="width:13%;" />
+            <col style="width:16%;" />
+            <col style="width:32%;" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Type</th>
+              <th>Req</th>
+              <th>Default</th>
+              <th>Constraints</th>
+              <th>Description</th>
+            </tr>
+          </thead>
+          <tbody id="tool-detail-params-body"></tbody>
+        </table>
+      </div>
+      <div id="tool-detail-no-params" class="hidden" style="font-family:var(--mono);font-size:12px;color:var(--fg-dim);padding:8px 0;">No parameters required or declared.</div>
+      <div id="tool-detail-instr-wrap" class="hidden" style="margin-top:14px;">
+        <details>
+          <summary style="cursor:pointer;font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:var(--fg-dim);">Server Instructions</summary>
+          <pre id="tool-detail-instr" class="instructions-box"></pre>
+        </details>
+      </div>
+      <div style="font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:var(--fg-dim);margin:14px 0 6px;">JSON inputSchema</div>
+      <pre id="tool-detail-schema" class="instructions-box" style="max-height:280px;"></pre>
+    </div>
+  </div>
+</div>
+
+<!-- UPDATE INFO MODAL -->
+<div id="update-info-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="update-info-title">
+  <div class="modal modal-upd-info">
+    <div class="modal-head">
+      <h2 id="update-info-title" style="margin:0;font-size:15px;">Version &amp; Updates</h2>
+      <button class="btn btn-compact" type="button" id="btn-close-update-info">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="laca-self-grid" style="margin-bottom:12px;">
+        <div class="laca-meta-cell"><div class="laca-meta-k">Current</div><div class="laca-meta-v" id="upd-info-current">--</div></div>
+        <div class="laca-meta-cell"><div class="laca-meta-k">Latest Stable</div><div class="laca-meta-v" id="upd-info-latest">--</div></div>
+        <div class="laca-meta-cell"><div class="laca-meta-k">Channel</div><div class="laca-meta-v" id="upd-info-channel">--</div></div>
+        <div class="laca-meta-cell"><div class="laca-meta-k">Last Checked</div><div class="laca-meta-v" id="upd-info-checked">--</div></div>
+        <div class="laca-meta-cell"><div class="laca-meta-k">Check Interval</div><div class="laca-meta-v" id="upd-info-interval">--</div></div>
+      </div>
+      <div id="upd-info-notes-wrap" class="hidden" style="margin-bottom:12px;">
+        <div style="font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:var(--fg-dim);margin-bottom:4px;">Release Notes</div>
+        <pre id="upd-info-notes" class="update-notes-pre"></pre>
+      </div>
+      <div class="copy-bar-actions" style="flex-wrap:wrap;">
+        <button class="btn" type="button" id="btn-update-check-now">Check Now</button>
+        <button class="btn btn-primary hidden" type="button" id="btn-update-info-apply">Update Now</button>
+        <button class="btn btn-muted hidden" type="button" id="btn-update-info-dismiss">Dismiss Reminder</button>
+        <a id="upd-info-link" class="btn" href="https://github.com/RizkySugiharto/laca-mcp/releases/latest" target="_blank" rel="noreferrer">GitHub Releases</a>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- SELF-UPDATE CONFIRM / PROGRESS MODAL -->
+<div id="update-apply-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="update-apply-title">
+  <div class="modal modal-card-wide">
+    <div class="modal-head">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <h2 id="update-apply-title" style="margin:0;font-size:15px;">Self-Update LACA</h2>
+        <span class="tag plain" id="upd-apply-phase-tag">confirm</span>
+      </div>
+      <button class="btn btn-compact" type="button" id="btn-close-update-apply">Close</button>
+    </div>
+    <div class="modal-body">
+      <div id="upd-apply-confirm-view">
+        <p id="upd-apply-summary" style="margin:0 0 10px;line-height:1.5;font-size:13.5px;"></p>
+        <div class="laca-meta-cell" style="margin-bottom:10px;">
+          <div class="laca-meta-k">Source / Command</div>
+          <div class="laca-meta-v" id="upd-apply-cmd-preview">--</div>
+        </div>
+        <div style="font-size:12px;color:var(--fg-muted);line-height:1.5;margin-bottom:8px;">
+          GitHub Release binaries are verified against <code>SHA256SUMS.txt</code> and smoke-checked with <code>--version</code> before replacing the executable. Existing binary stays untouched if verification fails.
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="chk-auto-restart" />
+          <span>Auto-restart LACA server after update completes</span>
+        </label>
+        <div class="copy-bar-actions" style="margin-top:16px;flex-wrap:wrap;">
+          <button class="btn btn-primary" type="button" id="btn-confirm-self-update">Start Update</button>
+          <button class="btn hidden" type="button" id="btn-force-github-update">Replace with prebuilt GitHub Release</button>
+          <button class="btn btn-muted" type="button" id="btn-cancel-self-update">Cancel</button>
+        </div>
+      </div>
+      <div id="upd-apply-progress-view" class="hidden">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">
+          <span class="laca-spinner" id="upd-apply-spinner" aria-hidden="true"></span>
+          <strong id="upd-apply-status-msg" style="font-size:13.5px;">Starting update...</strong>
+        </div>
+        <div id="upd-apply-guidance-cmd-wrap" class="hidden" style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+          <code id="upd-apply-guidance-cmd" class="update-cmd-chip"></code>
+          <button class="btn btn-compact" type="button" id="btn-copy-guidance-cmd">Copy Command</button>
+        </div>
+        <pre id="upd-apply-logs" class="update-log-box"></pre>
       </div>
     </div>
   </div>
@@ -4118,7 +4630,7 @@ function setTab(tab) {
     btn.setAttribute('aria-selected', selected ? 'true' : 'false');
     btn.setAttribute('tabindex', selected ? '0' : '-1');
   });
-  ['events', 'skills', 'tasks', 'clients', 'scopes'].forEach(id => {
+  ['events', 'skills', 'tasks', 'tools', 'clients', 'scopes'].forEach(id => {
     document.getElementById('panel-' + id).classList.toggle('hidden', id !== tab);
   });
   if (tab === 'scopes') loadScopeRoots();
@@ -4141,6 +4653,7 @@ function setEmptyState(id, show, hasFilter, defaultTitle, defaultMsg) {
       box.value = '';
       box.focus();
       if (lastData) renderTables(lastData, true);
+      if (activeTab === 'tools' && typeof renderToolsExplorer === 'function') renderToolsExplorer();
     });
   } else {
     el.innerHTML = '<strong>' + esc(defaultTitle) + '</strong><span>' + esc(defaultMsg) + '</span>';
@@ -4270,13 +4783,13 @@ function renderTables(d, force) {
       : `${icon}${label}`;
     let actionsHtml = '';
     if (!enabled) {
-      actionsHtml = `<button class="btn btn-compact btn-enable${busyAction === 'enable' ? ' is-busy' : ''}" type="button" data-mcp-action="enable" data-mcp-server="${srvAttr}" aria-label="Enable ${srvAttr}" title="Enable ${srvAttr} (persists across restarts)"${disAttr}>${btnLbl('enable', ICON_ENABLE, 'Enable')}</button>`;
+      actionsHtml = `<button class="btn btn-compact" type="button" data-view-tools-server="${srvAttr}" aria-label="View tools for ${srvAttr}" title="Inspect cached tools for ${srvAttr}">Tools</button><button class="btn btn-compact btn-enable${busyAction === 'enable' ? ' is-busy' : ''}" type="button" data-mcp-action="enable" data-mcp-server="${srvAttr}" aria-label="Enable ${srvAttr}" title="Enable ${srvAttr} (persists across restarts)"${disAttr}>${btnLbl('enable', ICON_ENABLE, 'Enable')}</button>`;
     } else {
       const isStoppedOrIdle = state === 'stopped' || state === 'idle';
       const toggleBtn = isStoppedOrIdle
         ? `<button class="btn btn-compact btn-start${busyAction === 'start' ? ' is-busy' : ''}" type="button" data-mcp-action="start" data-mcp-server="${srvAttr}" aria-label="Start ${srvAttr}" title="Start ${srvAttr}"${disAttr}>${btnLbl('start', ICON_PLAY, 'Start')}</button>`
         : `<button class="btn btn-compact btn-stop${busyAction === 'stop' ? ' is-busy' : ''}" type="button" data-mcp-action="stop" data-mcp-server="${srvAttr}" aria-label="Stop ${srvAttr}" title="Stop ${srvAttr} (in-memory until Start or restart)"${disAttr}>${btnLbl('stop', ICON_STOP, 'Stop')}</button>`;
-      actionsHtml = `${toggleBtn}<button class="btn btn-compact${busyAction === 'restart' ? ' is-busy' : ''}" type="button" data-mcp-action="restart" data-mcp-server="${srvAttr}" aria-label="Restart ${srvAttr}" title="Reconnect and refresh tools for ${srvAttr}"${disAttr}>${btnLbl('restart', ICON_RESTART, 'Restart')}</button><button class="btn btn-compact btn-muted${busyAction === 'disable' ? ' is-busy' : ''}" type="button" data-mcp-action="disable" data-mcp-server="${srvAttr}" aria-label="Disable ${srvAttr}" title="Disable ${srvAttr} (persists across restarts)"${disAttr}>${btnLbl('disable', ICON_DISABLE, 'Disable')}</button>`;
+      actionsHtml = `<button class="btn btn-compact" type="button" data-view-tools-server="${srvAttr}" aria-label="View tools for ${srvAttr}" title="Inspect tools for ${srvAttr}">Tools</button>${toggleBtn}<button class="btn btn-compact${busyAction === 'restart' ? ' is-busy' : ''}" type="button" data-mcp-action="restart" data-mcp-server="${srvAttr}" aria-label="Restart ${srvAttr}" title="Reconnect and refresh tools for ${srvAttr}"${disAttr}>${btnLbl('restart', ICON_RESTART, 'Restart')}</button><button class="btn btn-compact btn-muted${busyAction === 'disable' ? ' is-busy' : ''}" type="button" data-mcp-action="disable" data-mcp-server="${srvAttr}" aria-label="Disable ${srvAttr}" title="Disable ${srvAttr} (persists across restarts)"${disAttr}>${btnLbl('disable', ICON_DISABLE, 'Disable')}</button>`;
     }
     const rowCls = enabled ? '' : ' class="is-disabled"';
     return `<tr${rowCls}>
@@ -4375,23 +4888,7 @@ async function loadStatus() {
     lastData = d;
 
     document.getElementById('sync-error').classList.add('hidden');
-    document.getElementById('meta-version').textContent = 'V' + (d.version || '--');
-    const updBanner = document.getElementById('update-banner');
-    if (d.update && d.update.update_available && d.update.latest_version) {
-      document.getElementById('update-banner-msg').textContent =
-        'Update available: v' + (d.version || '--') + ' -> v' + d.update.latest_version + '. Run `laca update` to upgrade.';
-      const relHref = safeHref(d.update.release_url || '');
-      const relLink = document.getElementById('update-release-link');
-      if (relHref) {
-        relLink.href = relHref;
-        relLink.classList.remove('hidden');
-      } else {
-        relLink.classList.add('hidden');
-      }
-      updBanner.classList.remove('hidden');
-    } else {
-      updBanner.classList.add('hidden');
-    }
+    if (typeof syncV06FromStatus === 'function') syncV06FromStatus(d);
     const srv = document.getElementById('server-name');
     srv.textContent = d.server_name || 'laca';
     srv.title = d.server_name || 'laca';
@@ -4478,7 +4975,6 @@ document.getElementById('btn-rescan-skills').addEventListener('click', (e) => po
 document.getElementById('btn-refresh-mcps').addEventListener('click', (e) => postAction('/api/local/downstream/refresh', 'Downstream MCPs refreshed.', e.currentTarget));
 document.getElementById('btn-refresh-now').addEventListener('click', () => loadStatus());
 document.getElementById('btn-retry-sync').addEventListener('click', () => loadStatus());
-document.getElementById('btn-copy-update-cmd').addEventListener('click', (e) => copyRaw('laca update', 'Update command', e.currentTarget));
 document.getElementById('search-box').addEventListener('input', () => { if (lastData) renderTables(lastData, true); });
 
 const tabButtons = Array.from(document.querySelectorAll('.tab-btn'));
@@ -5207,6 +5703,661 @@ setInterval(() => {
   if (isTunnelProcessing(lastTunnelState)) renderTunnelNote();
   activeBtnTimers.forEach((fn) => fn());
 }, 1000);
+
+
+// ---- v0.6.0: Tools Explorer, LACA Self Card, Rich Update Reminder & Self-Update Job ----
+let toolsCatalogCache = null;
+let toolsSelectedServer = 'all';
+let toolsFetchPromise = null;
+let activeToolDetail = null;
+let restartPollTimer = null;
+let lastStatusSnapshot = null;
+
+function escJsonSyntax(obj) {
+  const raw = JSON.stringify(obj, null, 2) || '{}';
+  return esc(raw).replace(
+    /(&quot;(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\&]|&(?!(?:quot|amp|lt|gt|#39);))*&quot;(\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g,
+    (m) => {
+      if (m.startsWith('&quot;')) {
+        return m.endsWith(':')
+          ? `<span style="color:#ff9b4f;">${m}</span>`
+          : `<span style="color:#a7f3d0;">${m}</span>`;
+      }
+      if (m === 'true' || m === 'false') return `<span style="color:#fbbf24;">${m}</span>`;
+      if (m === 'null') return `<span style="color:#7b7a74;">${m}</span>`;
+      return `<span style="color:#93c5fd;">${m}</span>`;
+    }
+  );
+}
+
+function fmtRelativeTime(iso) {
+  if (!iso) return 'Never';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 48) return `${diffHr}h ago`;
+  return new Date(ts).toLocaleDateString();
+}
+
+function copyTextSafe(text, okMsg) {
+  const fallback = () => {
+    const ta = document.createElement('textarea');
+    ta.value = String(text || '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); showToast(okMsg || 'Copied'); }
+    catch { showToast('Copy failed', true); }
+    ta.remove();
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(String(text || '')).then(() => showToast(okMsg || 'Copied')).catch(fallback);
+  } else {
+    fallback();
+  }
+}
+
+function openModalEl(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.add('open');
+}
+function closeModalEl(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.remove('open');
+}
+
+function syncV06FromStatus(d) {
+  if (!d) return;
+  lastStatusSnapshot = d;
+  const upd = d.update || null;
+  const ver = d.version ? 'v' + String(d.version).replace(/^v/i, '') : 'v--';
+  const pill = document.getElementById('meta-version');
+  if (pill) {
+    const hasUpd = Boolean(upd && upd.update_available);
+    pill.classList.toggle('has-update', hasUpd);
+    if (hasUpd) {
+      pill.innerHTML = `<span class="version-pill-dot" aria-hidden="true"></span>UPDATE v${esc(upd.latest_version)}`;
+      pill.title = `Update available: ${ver} -> v${upd.latest_version}`;
+    } else {
+      pill.textContent = `${ver} · Up to date`;
+      pill.title = `Running ${ver} (checks every ${d.update_check_interval_minutes || 10}m)`;
+    }
+  }
+
+  const banner = document.getElementById('update-banner');
+  if (banner) {
+    const show = Boolean(upd && upd.update_available && !upd.is_dismissed);
+    banner.classList.toggle('hidden', !show);
+    if (show) {
+      document.getElementById('update-banner-msg').textContent =
+        `Update available: v${upd.current_version} -> v${upd.latest_version}`;
+      document.getElementById('update-banner-tag').textContent = upd.install_channel || 'update';
+      const cmdEl = document.getElementById('update-banner-cmd');
+      if (cmdEl) {
+        cmdEl.textContent = upd.upgrade_command || 'laca update';
+        cmdEl.title = upd.upgrade_command || 'laca update';
+      }
+      const link = document.getElementById('update-release-link');
+      const _relUrl = safeHref(upd.release_url || ''); if (link && _relUrl) link.href = _relUrl;
+      const notesWrap = document.getElementById('update-banner-notes-wrap');
+      const notesEl = document.getElementById('update-banner-notes');
+      if (notesWrap && notesEl) {
+        if (upd.release_notes) {
+          notesEl.textContent = upd.release_notes;
+          notesWrap.classList.remove('hidden');
+        } else {
+          notesWrap.classList.add('hidden');
+        }
+      }
+    }
+  }
+
+  document.getElementById('upd-info-current').textContent = ver;
+  document.getElementById('upd-info-latest').textContent = upd ? 'v' + upd.latest_version : '--';
+  document.getElementById('upd-info-channel').textContent = (upd && upd.install_channel_label) || d.install_channel_label || '--';
+  document.getElementById('upd-info-checked').textContent = upd ? fmtRelativeTime(upd.last_checked_at) : 'Not checked yet';
+  document.getElementById('upd-info-interval').textContent = `${d.update_check_interval_minutes || 10} min (ETag)`;
+  const infoNotesWrap = document.getElementById('upd-info-notes-wrap');
+  const infoNotes = document.getElementById('upd-info-notes');
+  if (upd && upd.release_notes) {
+    infoNotes.textContent = upd.release_notes;
+    infoNotesWrap.classList.remove('hidden');
+  } else {
+    infoNotesWrap.classList.add('hidden');
+  }
+  const infoApply = document.getElementById('btn-update-info-apply');
+  const infoDismiss = document.getElementById('btn-update-info-dismiss');
+  if (upd && upd.update_available) {
+    infoApply.classList.remove('hidden');
+    infoDismiss.classList.remove('hidden');
+    infoDismiss.textContent = upd.is_dismissed ? 'Restore Reminder' : `Dismiss for v${upd.latest_version}`;
+  } else {
+    infoApply.classList.add('hidden');
+    infoDismiss.classList.add('hidden');
+  }
+  const _infoUrl = upd ? safeHref(upd.release_url || '') : ''; if (_infoUrl) {
+    document.getElementById('upd-info-link').href = _infoUrl;
+  }
+
+  const lc = Number(d.laca_tools_count || 15);
+  const bc = Number(d.builtin_tools_count || 4);
+  const dsCount = (d.downstream_status || []).reduce((acc, s) => acc + Number(s.cached_tools || 0), 0);
+  document.getElementById('count-tools').textContent = fmtNum(lc + bc + dsCount);
+  document.getElementById('laca-self-version').textContent = ver;
+  document.getElementById('laca-meta-name').textContent = d.server_name || 'laca';
+  document.getElementById('laca-meta-counts').textContent = `${lc} top-level + ${bc} built-in`;
+  document.getElementById('laca-meta-trust').textContent = d.trust_annotations ? 'Relaxed (auto-run)' : 'Standard (confirm)';
+  document.getElementById('laca-meta-shell').textContent = d.shell || '--';
+  document.getElementById('laca-meta-cwd').textContent = d.default_cwd || '--';
+  document.getElementById('laca-meta-cwd').title = d.default_cwd || '';
+
+  if (d.update_job) {
+    syncUpdateJobUI(d.update_job);
+  }
+}
+
+async function fetchToolsCatalog(force) {
+  if (toolsCatalogCache && !force) return toolsCatalogCache;
+  if (toolsFetchPromise && !force) return toolsFetchPromise;
+  toolsFetchPromise = (async () => {
+    try {
+      const r = await fetch('/api/local/tools');
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      toolsCatalogCache = await r.json();
+      const instrEl = document.getElementById('laca-self-instructions');
+      if (instrEl && toolsCatalogCache.laca_server) {
+        instrEl.textContent = toolsCatalogCache.laca_server.instructions || '';
+      }
+      renderToolsExplorer();
+      return toolsCatalogCache;
+    } catch (e) {
+      showToast('Failed loading tool schemas: ' + e.message, true);
+      return null;
+    } finally {
+      toolsFetchPromise = null;
+    }
+  })();
+  return toolsFetchPromise;
+}
+
+function toolFlagBadges(t) {
+  const badges = [];
+  const st = String(t.state || 'cached').toLowerCase();
+  const stCls = st === 'live' || st === 'ready' ? 'ok' : (st === 'deferred' ? 'accent' : (st === 'disabled' || st === 'error' ? 'err' : (st === 'stopped' ? 'warn' : '')));
+  badges.push(`<span class="mini-tag ${stCls}">${esc(st)}</span>`);
+  const ann = t.annotations;
+  if (ann && typeof ann === 'object') {
+    if (ann.readOnlyHint) badges.push('<span class="mini-tag ok">RO</span>');
+    if (ann.destructiveHint) badges.push('<span class="mini-tag err">DEL</span>');
+    if (ann.idempotentHint) badges.push('<span class="mini-tag">IDEMP</span>');
+    if (ann.openWorldHint) badges.push('<span class="mini-tag warn">NET/EXT</span>');
+  }
+  return `<div class="badge-row">${badges.join('')}</div>`;
+}
+
+function renderToolsExplorer() {
+  if (!toolsCatalogCache) return;
+  const cat = toolsCatalogCache;
+  const q = (document.getElementById('search-box').value || '').trim().toLowerCase();
+
+  const chips = [
+    { id: 'all', label: `All (${cat.total_tools})` },
+    { id: 'laca', label: `LACA (${cat.laca_tools.length})` },
+    { id: 'builtin', label: `Built-in (${cat.builtin_tools.length})` },
+  ];
+  for (const ds of cat.downstream_servers || []) {
+    chips.push({ id: ds.status.name, label: `${ds.status.name} (${ds.tools.length})` });
+  }
+  const chipsEl = document.getElementById('tools-filter-chips');
+  chipsEl.innerHTML = chips.map(c => {
+    const active = toolsSelectedServer.toLowerCase() === c.id.toLowerCase();
+    return `<button class="chip-btn${active ? ' is-active' : ''}" type="button" data-tools-chip="${esc(c.id)}">${esc(c.label)}</button>`;
+  }).join('');
+
+  const metaStrip = document.getElementById('tools-meta-strip');
+  const sel = toolsSelectedServer.toLowerCase();
+  if (sel === 'all' || sel === 'laca') {
+    const info = cat.laca_server;
+    metaStrip.classList.remove('hidden');
+    metaStrip.innerHTML = `
+      <div class="tools-meta-row">
+        <span><strong style="color:var(--fg);">LACA (${esc(info.server_name)})</strong> · v${esc(info.version)} · ${esc(info.transport)} · ${info.laca_tools_count} top-level + ${info.builtin_tools_count} built-in · ${info.trust_annotations ? 'Relaxed' : 'Standard'} annotations</span>
+        <button class="btn btn-compact" type="button" id="btn-tools-meta-instr">Toggle Instructions</button>
+      </div>
+      <pre class="instructions-box hidden" id="tools-meta-instr-pre">${esc(info.instructions || '')}</pre>
+    `;
+  } else if (sel === 'builtin') {
+    metaStrip.classList.remove('hidden');
+    metaStrip.innerHTML = `<div class="tools-meta-row"><span><strong style="color:var(--fg);">Deferred Built-ins</strong> — reached via <code>ToolSearch(invoke_tool="builtin__...")</code> without expanding the frozen 15-tool top-level surface.</span></div>`;
+  } else {
+    const ds = (cat.downstream_servers || []).find(s => s.status.name.toLowerCase() === sel);
+    if (ds) {
+      metaStrip.classList.remove('hidden');
+      metaStrip.innerHTML = `
+        <div class="tools-meta-row">
+          <span><strong style="color:var(--fg);">${esc(ds.status.name)}</strong> · ${esc(ds.status.launch_mode)} · state: ${esc(ds.status.state)} · ${ds.tools.length} tool(s)${ds.status.last_latency_ms != null ? ' · ' + ds.status.last_latency_ms + 'ms' : ''}</span>
+          ${ds.instructions ? '<button class="btn btn-compact" type="button" id="btn-tools-meta-instr">Toggle Server Instructions</button>' : ''}
+        </div>
+        ${ds.status.last_error ? `<div style="font-family:var(--mono);font-size:11px;color:var(--err);">Error: ${esc(ds.status.last_error)}</div>` : ''}
+        ${ds.instructions ? `<pre class="instructions-box hidden" id="tools-meta-instr-pre">${esc(ds.instructions)}</pre>` : ''}
+      `;
+    } else {
+      metaStrip.classList.add('hidden');
+    }
+  }
+  const instrToggleBtn = document.getElementById('btn-tools-meta-instr');
+  if (instrToggleBtn) {
+    instrToggleBtn.addEventListener('click', () => {
+      const pre = document.getElementById('tools-meta-instr-pre');
+      if (pre) pre.classList.toggle('hidden');
+    });
+  }
+
+  const rows = [];
+  const pushTool = (t, srvInstr) => {
+    const propNames = t.input_schema && t.input_schema.properties ? Object.keys(t.input_schema.properties).join(' ') : '';
+    const hay = `${t.name} ${t.full_name} ${t.server_name} ${t.description} ${propNames}`.toLowerCase();
+    if (q && !hay.includes(q)) return;
+    rows.push({ kind: 'tool', tool: t, server_instructions: srvInstr || '' });
+  };
+
+  if (sel === 'all' || sel === 'laca') {
+    for (const t of cat.laca_tools || []) pushTool(t, cat.laca_server.instructions);
+  }
+  if (sel === 'all' || sel === 'builtin') {
+    for (const t of cat.builtin_tools || []) pushTool(t, '');
+  }
+  for (const ds of cat.downstream_servers || []) {
+    if (sel !== 'all' && ds.status.name.toLowerCase() !== sel) continue;
+    if (!ds.tools || ds.tools.length === 0) {
+      if (!q || ds.status.name.toLowerCase().includes(q)) {
+        rows.push({ kind: 'uncached', status: ds.status });
+      }
+    } else {
+      for (const t of ds.tools) pushTool(t, ds.instructions || '');
+    }
+  }
+
+  const tbody = document.getElementById('tools-body');
+  tbody.innerHTML = rows.map((row, idx) => {
+    if (row.kind === 'uncached') {
+      const s = row.status;
+      return `<tr>
+        <td class="td-mono td-muted">(Not yet discovered)</td>
+        <td class="td-mono">${esc(s.name)}</td>
+        <td class="td-muted">Start or refresh this MCP server to fetch and cache tool schemas.</td>
+        <td class="td-mono td-muted">--</td>
+        <td><span class="mini-tag warn">${esc(s.state || 'idle')}</span></td>
+      </tr>`;
+    }
+    const t = row.tool;
+    const sub = t.full_name !== t.name ? `<span class="tool-subname" title="${esc(t.full_name)}">${esc(t.full_name)}</span>` : '';
+    const firstDesc = String(t.description || '').replace(/\s+/g, ' ').trim();
+    const srcLabel = t.source === 'laca' ? 'LACA' : (t.source === 'builtin' ? 'Built-in' : t.server_name);
+    const paramLabel = t.required_count > 0 ? `${t.param_count} (${t.required_count}*)` : `${t.param_count}`;
+    return `<tr class="is-clickable" data-tool-row-idx="${idx}" style="cursor:pointer;">
+      <td class="td-mono" title="${esc(t.full_name)}"><strong>${esc(t.name)}</strong>${sub}</td>
+      <td class="td-mono td-muted" title="${esc(srcLabel)}">${esc(srcLabel)}</td>
+      <td title="${esc(firstDesc)}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(firstDesc || '--')}</td>
+      <td class="td-mono td-muted">${esc(paramLabel)}</td>
+      <td>${toolFlagBadges(t)}</td>
+    </tr>`;
+  }).join('');
+
+  tbody.querySelectorAll('tr[data-tool-row-idx]').forEach(tr => {
+    tr.addEventListener('click', () => {
+      const row = rows[Number(tr.getAttribute('data-tool-row-idx'))];
+      if (row && row.kind === 'tool') openToolDetail(row.tool, row.server_instructions);
+    });
+  });
+
+  setEmptyState('tools-empty', rows.length === 0, Boolean(q), 'No tools match the current filter', 'Try clearing your search or refreshing downstream MCP schemas.');
+}
+
+function openToolDetail(t, srvInstr) {
+  activeToolDetail = t;
+  document.getElementById('tool-detail-title').textContent = t.name;
+  document.getElementById('tool-detail-fullname').textContent = t.full_name;
+  document.getElementById('tool-detail-source').textContent = t.source === 'laca' ? 'LACA' : (t.source === 'builtin' ? 'Built-in' : t.server_name);
+  document.getElementById('tool-detail-state').textContent = t.state || 'cached';
+  document.getElementById('tool-detail-desc').textContent = t.description || '(No description provided)';
+  document.getElementById('btn-copy-tool-fullname').classList.toggle('hidden', t.full_name === t.name);
+
+  const annWrap = document.getElementById('tool-detail-annotations');
+  if (t.annotations && typeof t.annotations === 'object') {
+    const a = t.annotations;
+    annWrap.innerHTML = [
+      `<span class="mini-tag ${a.readOnlyHint ? 'ok' : ''}">readOnly: ${Boolean(a.readOnlyHint)}</span>`,
+      `<span class="mini-tag ${a.destructiveHint ? 'err' : ''}">destructive: ${Boolean(a.destructiveHint)}</span>`,
+      `<span class="mini-tag">idempotent: ${Boolean(a.idempotentHint)}</span>`,
+      `<span class="mini-tag ${a.openWorldHint ? 'warn' : ''}">openWorld: ${Boolean(a.openWorldHint)}</span>`,
+    ].join('');
+    annWrap.classList.remove('hidden');
+  } else {
+    annWrap.innerHTML = '';
+    annWrap.classList.add('hidden');
+  }
+
+  const schema = t.input_schema || {};
+  const props = schema.properties && typeof schema.properties === 'object' ? schema.properties : {};
+  const reqSet = new Set(Array.isArray(schema.required) ? schema.required : []);
+  const keys = Object.keys(props);
+  const pBody = document.getElementById('tool-detail-params-body');
+  const pWrap = document.getElementById('tool-detail-params-wrap');
+  const pNone = document.getElementById('tool-detail-no-params');
+  if (keys.length === 0) {
+    pWrap.classList.add('hidden');
+    pNone.classList.remove('hidden');
+  } else {
+    pWrap.classList.remove('hidden');
+    pNone.classList.add('hidden');
+    pBody.innerHTML = keys.map(k => {
+      const spec = props[k] || {};
+      const ty = Array.isArray(spec.type) ? spec.type.join('|') : (spec.type || (spec.enum ? 'enum' : 'any'));
+      const def = spec.default !== undefined ? JSON.stringify(spec.default) : '--';
+      const cons = [];
+      if (Array.isArray(spec.enum)) cons.push('enum: ' + spec.enum.map(x => String(x)).join(', '));
+      if (spec.minimum !== undefined) cons.push('min ' + spec.minimum);
+      if (spec.maximum !== undefined) cons.push('max ' + spec.maximum);
+      if (spec.minItems !== undefined) cons.push('minItems ' + spec.minItems);
+      if (spec.maxItems !== undefined) cons.push('maxItems ' + spec.maxItems);
+      return `<tr>
+        <td class="td-mono" title="${esc(k)}"><strong>${esc(k)}</strong></td>
+        <td class="td-mono td-muted">${esc(ty)}</td>
+        <td class="td-mono">${reqSet.has(k) ? '<span class="mini-tag accent">yes</span>' : 'no'}</td>
+        <td class="td-mono td-muted" title="${esc(def)}">${esc(def)}</td>
+        <td class="td-mono td-muted" title="${esc(cons.join('; '))}">${esc(cons.join('; ') || '--')}</td>
+        <td title="${esc(spec.description || '')}">${esc(spec.description || '--')}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  const instrWrap = document.getElementById('tool-detail-instr-wrap');
+  const instrEl = document.getElementById('tool-detail-instr');
+  if (srvInstr) {
+    instrEl.textContent = srvInstr;
+    instrWrap.classList.remove('hidden');
+  } else {
+    instrWrap.classList.add('hidden');
+  }
+
+  document.getElementById('tool-detail-schema').innerHTML = escJsonSyntax(schema);
+  openModalEl('tool-detail-modal');
+}
+
+function jumpToToolsServer(srv) {
+  toolsSelectedServer = srv || 'all';
+  const btn = document.getElementById('tab-tools');
+  if (btn) btn.click();
+  fetchToolsCatalog(false).then(() => renderToolsExplorer());
+}
+
+const _origSetTabV06 = setTab;
+setTab = function(tab) {
+  _origSetTabV06(tab);
+  if (tab === 'tools') {
+    if (toolsCatalogCache) renderToolsExplorer();
+    else fetchToolsCatalog(false);
+  }
+  if (tab === 'clients' && !toolsCatalogCache) fetchToolsCatalog(false);
+};
+
+document.getElementById('tools-filter-chips').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-tools-chip]');
+  if (!btn) return;
+  toolsSelectedServer = btn.getAttribute('data-tools-chip') || 'all';
+  renderToolsExplorer();
+});
+document.getElementById('btn-refresh-tools').addEventListener('click', async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    await fetch('/api/local/downstream/refresh', { method: 'POST' });
+    await fetchToolsCatalog(true);
+    showToast('Tool catalog refreshed.');
+  } catch (err) {
+    showToast('Refresh failed: ' + err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+document.getElementById('search-box').addEventListener('input', () => {
+  if (!document.getElementById('panel-tools').classList.contains('hidden')) {
+    renderToolsExplorer();
+  }
+});
+document.getElementById('btn-view-laca-tools').addEventListener('click', () => jumpToToolsServer('laca'));
+document.getElementById('btn-toggle-laca-instr').addEventListener('click', async (e) => {
+  const pre = document.getElementById('laca-self-instructions');
+  if (pre.classList.contains('hidden')) {
+    if (!toolsCatalogCache) await fetchToolsCatalog(false);
+    pre.classList.remove('hidden');
+    e.currentTarget.textContent = 'Hide Instructions';
+  } else {
+    pre.classList.add('hidden');
+    e.currentTarget.textContent = 'Show Instructions';
+  }
+});
+document.getElementById('downstream-body').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-view-tools-server]');
+  if (!btn) return;
+  jumpToToolsServer(btn.getAttribute('data-view-tools-server'));
+});
+document.getElementById('btn-close-tool-detail').addEventListener('click', () => closeModalEl('tool-detail-modal'));
+document.getElementById('btn-copy-tool-name').addEventListener('click', () => {
+  if (activeToolDetail) copyTextSafe(activeToolDetail.name, 'Tool name copied.');
+});
+document.getElementById('btn-copy-tool-fullname').addEventListener('click', () => {
+  if (activeToolDetail) copyTextSafe(activeToolDetail.full_name, 'Full tool name copied.');
+});
+document.getElementById('btn-copy-tool-schema').addEventListener('click', () => {
+  if (activeToolDetail) copyTextSafe(JSON.stringify(activeToolDetail.input_schema, null, 2), 'JSON schema copied.');
+});
+
+document.getElementById('meta-version').addEventListener('click', () => openModalEl('update-info-modal'));
+document.getElementById('btn-close-update-info').addEventListener('click', () => closeModalEl('update-info-modal'));
+document.getElementById('btn-close-update-apply').addEventListener('click', () => closeModalEl('update-apply-modal'));
+document.getElementById('btn-cancel-self-update').addEventListener('click', () => closeModalEl('update-apply-modal'));
+
+document.getElementById('btn-copy-update-cmd').addEventListener('click', () => {
+  const cmd = (lastStatusSnapshot && lastStatusSnapshot.update && lastStatusSnapshot.update.upgrade_command) || 'laca update';
+  copyTextSafe(cmd, 'Upgrade command copied.');
+});
+document.getElementById('btn-copy-guidance-cmd').addEventListener('click', () => {
+  const cmd = document.getElementById('upd-apply-guidance-cmd').textContent || '';
+  copyTextSafe(cmd, 'Command copied.');
+});
+
+async function handleCheckUpdatesNow(btn) {
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = 'Checking...';
+  try {
+    const r = await fetch('/api/local/update/check', { method: 'POST' });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    if (lastStatusSnapshot) {
+      lastStatusSnapshot.update = j.update;
+      syncV06FromStatus(lastStatusSnapshot);
+    }
+    showToast(j.update && j.update.update_available
+      ? `Update available: v${j.update.latest_version}`
+      : 'Already on the latest stable version.');
+  } catch (e) {
+    showToast('Update check failed: ' + e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+document.getElementById('btn-update-check-now').addEventListener('click', (e) => handleCheckUpdatesNow(e.currentTarget));
+
+async function handleDismissToggle(clear) {
+  const upd = lastStatusSnapshot && lastStatusSnapshot.update;
+  try {
+    const r = await fetch('/api/local/update/dismiss', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version: upd ? upd.latest_version : null, clear: Boolean(clear) }),
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    if (lastStatusSnapshot) {
+      lastStatusSnapshot.update = j.update;
+      syncV06FromStatus(lastStatusSnapshot);
+    }
+    showToast(clear ? 'Update reminder restored.' : 'Update reminder dismissed for this release.');
+  } catch (e) {
+    showToast('Failed updating reminder: ' + e.message, true);
+  }
+}
+document.getElementById('btn-dismiss-update').addEventListener('click', () => handleDismissToggle(false));
+document.getElementById('btn-update-info-dismiss').addEventListener('click', () => {
+  const upd = lastStatusSnapshot && lastStatusSnapshot.update;
+  handleDismissToggle(Boolean(upd && upd.is_dismissed));
+});
+
+function openUpdateApplyModal() {
+  closeModalEl('update-info-modal');
+  const d = lastStatusSnapshot || {};
+  const upd = d.update || {};
+  const job = d.update_job;
+  const confirmView = document.getElementById('upd-apply-confirm-view');
+  const progView = document.getElementById('upd-apply-progress-view');
+
+  if (job && job.active) {
+    confirmView.classList.add('hidden');
+    progView.classList.remove('hidden');
+    syncUpdateJobUI(job);
+    openModalEl('update-apply-modal');
+    return;
+  }
+
+  confirmView.classList.remove('hidden');
+  progView.classList.add('hidden');
+  document.getElementById('upd-apply-phase-tag').textContent = 'confirm';
+  document.getElementById('upd-apply-phase-tag').className = 'tag plain';
+  const channel = upd.install_channel || d.install_channel || 'standalone';
+  document.getElementById('upd-apply-summary').textContent =
+    `Upgrade LACA from v${upd.current_version || d.version || '--'} to v${upd.latest_version || 'latest'} (${upd.install_channel_label || channel}).`;
+  document.getElementById('upd-apply-cmd-preview').textContent = upd.upgrade_command || 'laca update';
+  document.getElementById('chk-auto-restart').checked = (channel === 'standalone');
+  document.getElementById('btn-force-github-update').classList.toggle('hidden', channel !== 'local_build');
+  openModalEl('update-apply-modal');
+}
+
+document.getElementById('btn-open-update-apply').addEventListener('click', openUpdateApplyModal);
+document.getElementById('btn-update-info-apply').addEventListener('click', openUpdateApplyModal);
+
+async function triggerSelfUpdate(forceGithub) {
+  const autoRestart = document.getElementById('chk-auto-restart').checked;
+  const confirmView = document.getElementById('upd-apply-confirm-view');
+  const progView = document.getElementById('upd-apply-progress-view');
+  confirmView.classList.add('hidden');
+  progView.classList.remove('hidden');
+  document.getElementById('upd-apply-status-msg').textContent = 'Initiating self-update...';
+  document.getElementById('upd-apply-logs').textContent = '';
+
+  try {
+    const r = await fetch('/api/local/update/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ auto_restart: autoRestart, force_github: Boolean(forceGithub) }),
+    });
+    const j = await r.json();
+    if (!r.ok && r.status !== 202) {
+      if (j.update_job) syncUpdateJobUI(j.update_job);
+      throw new Error(j.error || ('HTTP ' + r.status));
+    }
+    if (j.update_job) syncUpdateJobUI(j.update_job);
+  } catch (e) {
+    document.getElementById('upd-apply-phase-tag').textContent = 'error';
+    document.getElementById('upd-apply-phase-tag').className = 'tag err';
+    document.getElementById('upd-apply-spinner').classList.add('hidden');
+    document.getElementById('upd-apply-status-msg').textContent = 'Update failed: ' + e.message;
+  }
+}
+
+document.getElementById('btn-confirm-self-update').addEventListener('click', () => triggerSelfUpdate(false));
+document.getElementById('btn-force-github-update').addEventListener('click', () => triggerSelfUpdate(true));
+
+function syncUpdateJobUI(job) {
+  if (!job) return;
+  const tag = document.getElementById('upd-apply-phase-tag');
+  const msg = document.getElementById('upd-apply-status-msg');
+  const spinner = document.getElementById('upd-apply-spinner');
+  const logs = document.getElementById('upd-apply-logs');
+  const gWrap = document.getElementById('upd-apply-guidance-cmd-wrap');
+  const gCmd = document.getElementById('upd-apply-guidance-cmd');
+  if (!tag || !msg || !logs) return;
+
+  tag.textContent = job.phase || 'working';
+  tag.className = 'tag ' + (job.phase === 'error' ? 'err' : (job.phase === 'done' ? 'ok' : (job.phase === 'guidance' ? 'warn' : 'plain')));
+  msg.textContent = job.message || '';
+  spinner.classList.toggle('hidden', !job.active || job.phase === 'done' || job.phase === 'error' || job.phase === 'guidance');
+  logs.textContent = (job.logs || []).join('\n');
+  logs.scrollTop = logs.scrollHeight;
+
+  if (job.phase === 'guidance' && job.command_preview) {
+    gCmd.textContent = job.command_preview;
+    gWrap.classList.remove('hidden');
+  } else {
+    gWrap.classList.add('hidden');
+  }
+
+  if (job.phase === 'restarting' && !restartPollTimer) {
+    const targetVer = job.target_version ? String(job.target_version).replace(/^v/i, '') : null;
+    const deadline = Date.now() + 25000;
+    restartPollTimer = setInterval(async () => {
+      if (Date.now() > deadline) {
+        clearInterval(restartPollTimer);
+        restartPollTimer = null;
+        tag.textContent = 'restart_required';
+        tag.className = 'tag warn';
+        spinner.classList.add('hidden');
+        msg.textContent = 'Restart required — run `laca start` to launch the updated binary.';
+        return;
+      }
+      try {
+        const r = await fetch('/api/local/status', { cache: 'no-store' });
+        if (!r.ok) return;
+        const d = await r.json();
+        const liveVer = String(d.version || '').replace(/^v/i, '');
+        if (targetVer && liveVer === targetVer) {
+          clearInterval(restartPollTimer);
+          restartPollTimer = null;
+          tag.textContent = 'done';
+          tag.className = 'tag ok';
+          spinner.classList.add('hidden');
+          msg.textContent = `Restarted cleanly on v${liveVer}! Reloading...`;
+          setTimeout(() => location.reload(), 900);
+        }
+      } catch (_) {}
+    }, 1000);
+  }
+}
+
+['tool-detail-modal', 'update-info-modal', 'update-apply-modal'].forEach(mid => {
+  const el = document.getElementById(mid);
+  if (el) {
+    el.addEventListener('click', (e) => {
+      if (e.target === el) closeModalEl(mid);
+    });
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    closeModalEl('tool-detail-modal');
+    closeModalEl('update-info-modal');
+    closeModalEl('update-apply-modal');
+  }
+});
+
 
 loadStatus();
 setInterval(loadStatus, 3000);

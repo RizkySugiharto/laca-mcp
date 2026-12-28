@@ -90,6 +90,15 @@ Lists or searches discovered local `SKILL.md` packages (global + active launch d
 | :--- | :--- |
 | `-q, --query <TEXT>` | Hybrid BM25 + name-boost search query (returns top 50) |
 
+### `laca tools`
+
+Inspect LACA's own MCP metadata, all 15 top-level tools, the 4 deferred `builtin__*` utilities, and cached/live downstream MCP tool schemas. Reuses the same `ToolsCatalog` helper as `GET /api/local/tools` on the loopback dashboard.
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--server <NAME>` | *(all)* | Filter to `laca`, `builtin`, or a specific downstream MCP server name |
+| `--json` | `false` | Emit full JSON catalog including `input_schema`, annotations, and server `instructions` |
+
 ### `laca autostart <ACTION>`
 
 Manages OS login autostart for `laca start`.
@@ -107,6 +116,7 @@ Checks for or installs the latest stable release of `laca`. Auto-detects standal
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--check` | `false` | Check current vs latest stable version without modifying binaries |
+| `--dismiss` | `false` | Dismiss CLI and dashboard update reminders for the cached latest (or `--version`) release |
 | `--version <TAG>` | *(latest stable)* | Pin or downgrade to a specific release tag (e.g. `0.3.0` or `v0.3.0`) |
 | `-y, --yes` | `false` | Skip interactive confirmation prompt |
 | `--source <SRC>` | `auto` | Force update channel: `auto`, `github`, `npm`, or `cargo` |
@@ -235,8 +245,10 @@ auto_import_local_configs = true
 # disabled = false
 
 [update]
-# Non-blocking passive update check against GitHub Releases on `laca start` (24h cache TTL)
+# Non-blocking periodic update check against GitHub Releases while `laca start` runs (uses If-None-Match ETag)
 check_on_startup = true
+# Polling interval in minutes (default 10, minimum clamped to 5)
+check_interval_minutes = 10
 ```
 
 ---

@@ -2446,3 +2446,185 @@ mcp.result({"names": names, "instr": tools.instructions})
     )
     .await;
 }
+
+#[tokio::test]
+async fn tools_explorer_and_update_reminder_loopback_apis() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = AppConfig::default();
+    let (base, state) = spawn_test_server(cfg, dir.path(), dir.path()).await;
+    let client = reqwest::Client::new();
+
+    // 1. Strict loopback isolation: reject proxied requests with 403 Forbidden
+    for (method, path) in [
+        ("GET", "/api/local/tools"),
+        ("GET", "/api/local/update/status"),
+        ("POST", "/api/local/update/check"),
+        ("POST", "/api/local/update/dismiss"),
+        ("POST", "/api/local/update/apply"),
+    ] {
+        let req = if method == "GET" {
+            client.get(format!("{base}{path}"))
+        } else {
+            client.post(format!("{base}{path}"))
+        };
+        let resp = req
+            .header("x-forwarded-for", "203.0.113.10")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "{method} {path} must reject proxied requests"
+        );
+    }
+
+    // 1b. Dashboard HTML wires `panel-tools` into `setTab(...)` so opening Tools unhides the panel
+    let dash_html = client
+        .get(format!("{base}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(dash_html.contains("id=\"panel-tools\""));
+    assert!(
+        dash_html.contains("['events', 'skills', 'tasks', 'tools', 'clients', 'scopes']"),
+        "setTab must include 'tools' in the panel toggle list"
+    );
+
+    // 2. /api/local/status stays lightweight (counts & interval, no full tool schemas)
+    let st: Value = client
+        .get(format!("{base}/api/local/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["laca_tools_count"], 15);
+    assert_eq!(st["builtin_tools_count"], 4);
+    assert_eq!(st["update_check_interval_minutes"], 10);
+    assert!(st.get("laca_tools").is_none());
+
+    // 3. GET /api/local/tools returns LACA server info, 15 top-level tools, and 4 built-ins
+    let cat: Value = client
+        .get(format!("{base}/api/local/tools"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cat["laca_server"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(cat["laca_server"]["laca_tools_count"], 15);
+    assert_eq!(cat["laca_server"]["builtin_tools_count"], 4);
+    assert!(
+        !cat["laca_server"]["instructions"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+    assert_eq!(cat["laca_tools"].as_array().unwrap().len(), 15);
+    assert_eq!(cat["builtin_tools"].as_array().unwrap().len(), 4);
+    let batch_tool = cat["laca_tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "Batch")
+        .unwrap();
+    assert_eq!(batch_tool["input_schema"]["type"], "object");
+    assert!(batch_tool["annotations"]["readOnlyHint"].is_boolean());
+
+    // Filtering by ?server=laca and ?server=builtin
+    let cat_laca: Value = client
+        .get(format!("{base}/api/local/tools?server=laca"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cat_laca["laca_tools"].as_array().unwrap().len(), 15);
+    assert_eq!(cat_laca["builtin_tools"].as_array().unwrap().len(), 0);
+    assert_eq!(cat_laca["downstream_servers"].as_array().unwrap().len(), 0);
+
+    let cat_builtin: Value = client
+        .get(format!("{base}/api/local/tools?server=builtin"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cat_builtin["laca_tools"].as_array().unwrap().len(), 0);
+    assert_eq!(cat_builtin["builtin_tools"].as_array().unwrap().len(), 4);
+
+    // 4. Seed update_check.json and verify /api/local/update/status & dismiss/restore toggle
+    let cache = json!({
+        "last_checked_at": chrono::Utc::now().to_rfc3339(),
+        "latest_version": "99.1.0",
+        "release_url": "https://example.invalid/releases/tag/v99.1.0",
+        "release_notes": "- New tools explorer\n- Periodic update checks"
+    });
+    std::fs::write(
+        dir.path().join("update_check.json"),
+        serde_json::to_string_pretty(&cache).unwrap(),
+    )
+    .unwrap();
+
+    let upd_st: Value = client
+        .get(format!("{base}/api/local/update/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(upd_st["update"]["update_available"], true);
+    assert_eq!(upd_st["update"]["is_dismissed"], false);
+    assert_eq!(upd_st["update"]["latest_version"], "99.1.0");
+
+    let dismissed: Value = client
+        .post(format!("{base}/api/local/update/dismiss"))
+        .json(&json!({ "version": "99.1.0", "clear": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dismissed["update"]["is_dismissed"], true);
+
+    let restored: Value = client
+        .post(format!("{base}/api/local/update/dismiss"))
+        .json(&json!({ "clear": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restored["update"]["is_dismissed"], false);
+
+    // 5. Concurrent self-update guard returns 409 Conflict when a job is already active
+    {
+        let mut slot = state.update_job.write();
+        *slot = Some(laca::update::UpdateJobStatus::new(
+            laca::update::InstallChannel::Standalone,
+            "standalone",
+            false,
+            Some("99.1.0".into()),
+        ));
+    }
+    let conflict = client
+        .post(format!("{base}/api/local/update/apply"))
+        .json(&json!({ "auto_restart": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+    let body: Value = conflict.json().await.unwrap();
+    assert_eq!(body["ok"], false);
+}
