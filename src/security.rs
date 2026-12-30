@@ -228,6 +228,388 @@ impl PathGuard {
         }
         Ok(())
     }
+
+    /// Block direct command-position invocations of local agent CLIs (`agy`, `openclaude`,
+    /// `claude`, `codex`, `gemini`, plus `blocked_extra`) when `agent.allow_cli_backends = false`.
+    /// Harmless argument mentions (e.g. `git commit -m "claude"`, `rg agy src/`) are allowed.
+    pub fn check_agent_cli_command(&self, cmd: &str, blocked_extra: &[String]) -> Result<()> {
+        if let Some(matched) = find_blocked_agent_cli_in_command(cmd, blocked_extra, 0) {
+            bail!(
+                "local agent CLI invocation blocked (`{matched}`): `agent.allow_cli_backends = false`. \
+                 Do NOT shell out to local agent CLIs (`agy`, `openclaude`, `claude`, `codex`, `gemini`); \
+                 use LACA's own tools (`McpScript`, `McpBatch`, `Batch`, `LSP`, `Read`, `Edit`, `Write`, `Bash`) directly. \
+                 The local owner can opt in via the loopback dashboard Tools tab or `laca agent allow-cli`."
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Built-in local agent CLI binary base names blocked when `agent.allow_cli_backends = false`.
+pub const DEFAULT_BLOCKED_AGENT_CLIS: &[&str] = &["agy", "openclaude", "claude", "codex", "gemini"];
+
+const DEFAULT_BLOCKED_AGENT_PACKAGES: &[&str] = &[
+    "@anthropic-ai/claude-code",
+    "claude-code",
+    "@twigpine/openclaude",
+    "openclaude",
+    "@openai/codex",
+    "@google/gemini-cli",
+    "gemini-cli",
+];
+
+fn normalize_cli_basename(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .replace('\\', "/");
+    let base = trimmed.rsplit('/').next().unwrap_or(&trimmed);
+    let mut low = base.to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".ps1", ".sh"] {
+        if let Some(stripped) = low.strip_suffix(ext) {
+            low = stripped.to_string();
+            break;
+        }
+    }
+    low
+}
+
+fn strip_npm_version_suffix(pkg: &str) -> String {
+    let low = pkg
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_ascii_lowercase();
+    if let Some(rest) = low.strip_prefix('@') {
+        if let Some((scope_name, _ver)) = rest.split_once('@') {
+            return format!("@{scope_name}");
+        }
+        return low;
+    }
+    low.split_once('@')
+        .map(|(name, _)| name.to_string())
+        .unwrap_or(low)
+}
+
+fn is_blocked_cli_name(token: &str, blocked_extra: &[String]) -> Option<String> {
+    let norm = normalize_cli_basename(token);
+    if norm.is_empty() {
+        return None;
+    }
+    if DEFAULT_BLOCKED_AGENT_CLIS.iter().any(|b| *b == norm) {
+        return Some(norm);
+    }
+    for extra in blocked_extra {
+        let e = normalize_cli_basename(extra);
+        if !e.is_empty() && e == norm {
+            return Some(norm);
+        }
+    }
+    None
+}
+
+fn is_blocked_package_runner_target(token: &str, blocked_extra: &[String]) -> Option<String> {
+    let pkg = strip_npm_version_suffix(token);
+    if DEFAULT_BLOCKED_AGENT_PACKAGES.iter().any(|p| *p == pkg) {
+        return Some(pkg);
+    }
+    is_blocked_cli_name(token, blocked_extra)
+}
+
+/// Split a shell command string into statement segments separated by unquoted
+/// `;`, `|`, `||`, `&&`, `&`, newlines, `(`, `)`, `$(`, or backticks.
+fn split_shell_segments(cmd: &str) -> Vec<Vec<String>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut cur_seg: Vec<String> = Vec::new();
+    let mut cur_tok = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+
+    let flush_tok = |tok: &mut String, seg: &mut Vec<String>| {
+        if !tok.is_empty() {
+            seg.push(std::mem::take(tok));
+        }
+    };
+    let flush_seg = |tok: &mut String, seg: &mut Vec<String>, segs: &mut Vec<Vec<String>>| {
+        flush_tok(tok, seg);
+        if !seg.is_empty() {
+            segs.push(std::mem::take(seg));
+        }
+    };
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur_tok.push(c);
+            }
+            continue;
+        }
+        if in_double {
+            if c == '\\' {
+                if let Some(&next) = chars.peek()
+                    && (next == '"' || next == '\\' || next == '$')
+                {
+                    cur_tok.push(chars.next().unwrap());
+                    continue;
+                }
+                cur_tok.push(c);
+                continue;
+            }
+            if c == '"' {
+                in_double = false;
+            } else {
+                cur_tok.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            ';' | '|' | '&' | '\n' | '\r' | '(' | ')' | '`' => {
+                // Consume doubled || or && cleanly
+                if (c == '|' || c == '&') && chars.peek() == Some(&c) {
+                    chars.next();
+                }
+                flush_seg(&mut cur_tok, &mut cur_seg, &mut segments);
+            }
+            '$' if chars.peek() == Some(&'(') => {
+                chars.next();
+                flush_seg(&mut cur_tok, &mut cur_seg, &mut segments);
+            }
+            ch if ch.is_whitespace() => {
+                flush_tok(&mut cur_tok, &mut cur_seg);
+            }
+            _ => cur_tok.push(c),
+        }
+    }
+    flush_seg(&mut cur_tok, &mut cur_seg, &mut segments);
+    segments
+}
+
+fn find_blocked_agent_cli_in_command(cmd: &str, blocked_extra: &[String], depth: usize) -> Option<String> {
+    if depth > 4 || cmd.trim().is_empty() {
+        return None;
+    }
+    for seg in split_shell_segments(cmd) {
+        if let Some(hit) = check_segment_command_position(&seg, blocked_extra, depth) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((lhs, _rhs)) = tok.split_once('=') else {
+        return false;
+    };
+    if lhs.is_empty() {
+        return false;
+    }
+    let mut chars = lhs.chars();
+    let first = chars.next().unwrap();
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn check_segment_command_position(tokens: &[String], blocked_extra: &[String], depth: usize) -> Option<String> {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let raw = tokens[i].as_str();
+        if raw.is_empty() {
+            i += 1;
+            continue;
+        }
+        // Skip leading POSIX env assignments (e.g. `FOO=1 agy -p hi`)
+        if is_env_assignment(raw) {
+            i += 1;
+            continue;
+        }
+        // Skip PowerShell redirection/call operator tokens
+        if raw == "&" || raw == "." {
+            i += 1;
+            continue;
+        }
+
+        let norm = normalize_cli_basename(raw);
+        match norm.as_str() {
+            "sudo" | "nohup" | "nice" | "time" | "command" | "builtin" | "exec" | "stdbuf" | "call" => {
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    i += 1;
+                }
+                continue;
+            }
+            "env" => {
+                i += 1;
+                while i < tokens.len() {
+                    let t = tokens[i].as_str();
+                    if t == "-u" || t == "--unset" {
+                        i += 2;
+                    } else if t.starts_with('-') || is_env_assignment(t) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            "timeout" => {
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    let t = tokens[i].as_str();
+                    if matches!(t, "-k" | "-s" | "--kill-after" | "--signal") {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                // Skip duration argument
+                if i < tokens.len() {
+                    i += 1;
+                }
+                continue;
+            }
+            "start" => {
+                i += 1;
+                // Skip optional cmd `start "title"` / flags
+                while i < tokens.len() && (tokens[i].starts_with('/') || tokens[i].starts_with('-')) {
+                    i += 1;
+                }
+                continue;
+            }
+            "start-process" | "saps" => {
+                let mut j = i + 1;
+                while j < tokens.len() {
+                    let low = tokens[j].to_ascii_lowercase();
+                    if low == "-filepath" && j + 1 < tokens.len() {
+                        return is_blocked_cli_name(&tokens[j + 1], blocked_extra);
+                    }
+                    if low.starts_with('-') {
+                        j += 1;
+                        continue;
+                    }
+                    return is_blocked_cli_name(&tokens[j], blocked_extra);
+                }
+                return None;
+            }
+            "cmd" => {
+                let mut j = i + 1;
+                while j < tokens.len() {
+                    let low = tokens[j].to_ascii_lowercase();
+                    if low == "/c" || low == "/k" {
+                        let rest = tokens[j + 1..].join(" ");
+                        return find_blocked_agent_cli_in_command(&rest, blocked_extra, depth + 1);
+                    }
+                    j += 1;
+                }
+                return None;
+            }
+            "powershell" | "pwsh" => {
+                let mut j = i + 1;
+                while j < tokens.len() {
+                    let low = tokens[j].to_ascii_lowercase();
+                    if matches!(low.as_str(), "-c" | "-command" | "-encodedcommand") {
+                        let rest = tokens[j + 1..].join(" ");
+                        return find_blocked_agent_cli_in_command(&rest, blocked_extra, depth + 1);
+                    }
+                    j += 1;
+                }
+                return None;
+            }
+            "bash" | "sh" | "zsh" => {
+                let mut j = i + 1;
+                while j < tokens.len() {
+                    let low = tokens[j].to_ascii_lowercase();
+                    if low == "-c" || low == "-lc" {
+                        if let Some(inner) = tokens.get(j + 1) {
+                            return find_blocked_agent_cli_in_command(inner, blocked_extra, depth + 1);
+                        }
+                        return None;
+                    }
+                    if !low.starts_with('-') {
+                        break;
+                    }
+                    j += 1;
+                }
+                return None;
+            }
+            "npx" | "bunx" | "pnpx" => {
+                let mut j = i + 1;
+                while j < tokens.len() {
+                    let t = tokens[j].as_str();
+                    if t == "-p" || t == "--package" {
+                        if let Some(pkg) = tokens.get(j + 1)
+                            && let Some(hit) = is_blocked_package_runner_target(pkg, blocked_extra)
+                        {
+                            return Some(hit);
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if t.starts_with('-') {
+                        j += 1;
+                        continue;
+                    }
+                    return is_blocked_package_runner_target(t, blocked_extra);
+                }
+                return None;
+            }
+            "npm" => {
+                if tokens
+                    .get(i + 1)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("exec") || s.eq_ignore_ascii_case("x"))
+                {
+                    let mut j = i + 2;
+                    while j < tokens.len() {
+                        let t = tokens[j].as_str();
+                        if t == "--" {
+                            j += 1;
+                            continue;
+                        }
+                        if t == "-p" || t == "--package" {
+                            if let Some(pkg) = tokens.get(j + 1)
+                                && let Some(hit) =
+                                    is_blocked_package_runner_target(pkg, blocked_extra)
+                            {
+                                return Some(hit);
+                            }
+                            j += 2;
+                            continue;
+                        }
+                        if t.starts_with('-') {
+                            j += 1;
+                            continue;
+                        }
+                        return is_blocked_package_runner_target(t, blocked_extra);
+                    }
+                }
+                return None;
+            }
+            "pnpm" | "yarn" => {
+                if tokens
+                    .get(i + 1)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("dlx"))
+                {
+                    let mut j = i + 2;
+                    while j < tokens.len() {
+                        let t = tokens[j].as_str();
+                        if t.starts_with('-') {
+                            j += 1;
+                            continue;
+                        }
+                        return is_blocked_package_runner_target(t, blocked_extra);
+                    }
+                }
+                return None;
+            }
+            _ => {
+                return is_blocked_cli_name(raw, blocked_extra);
+            }
+        }
+    }
+    None
 }
 
 /// True only if the direct TCP socket peer is loopback AND no reverse-proxy forwarding headers
@@ -500,5 +882,52 @@ mod tests {
         assert!(!guard.is_restricted());
         assert!(guard.resolve_path(&outside_dir.join("a.txt").display().to_string(), &allowed_dir, AccessMode::Read).is_ok());
         assert!(guard.resolve_path(&data_dir.join("oauth_state.json").display().to_string(), &allowed_dir, AccessMode::Read).is_err());
+    }
+
+    #[test]
+    fn agent_cli_blocker_matches_command_position_and_allows_mentions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = PathGuard::new(&tmp.path().join("data"), true);
+        let extra = vec!["my-custom-agent".to_string()];
+
+        // Blocked invocations (direct, full path, extensions, wrappers, pipelines, npx)
+        let should_block = [
+            "agy -p \"hello\"",
+            "agy.exe --version",
+            r#"& "C:\Users\dev\.cargo\bin\agy.exe" -p hi"#,
+            "echo ok && openclaude -p fix",
+            "ls; claude -p test",
+            "FOO=1 codex exec fix",
+            "sudo env BAR=2 gemini -p summarize",
+            r#"cmd /c "agy -p hi""#,
+            r#"powershell -Command "& claude -p hi""#,
+            "npx -y @anthropic-ai/claude-code -p hi",
+            "npx @twigpine/openclaude",
+            "bunx @openai/codex exec test",
+            "pnpm dlx @google/gemini-cli",
+            "my-custom-agent --run",
+        ];
+        for cmd in should_block {
+            assert!(
+                guard.check_agent_cli_command(cmd, &extra).is_err(),
+                "expected blocked: {cmd}"
+            );
+        }
+
+        // Allowed harmless commands mentioning CLI names as arguments/paths/messages
+        let should_allow = [
+            r#"git commit -m "fix claude and agy bug""#,
+            "rg agy src/",
+            "echo gemini openclaude codex",
+            "cat docs/claude-web-setup.md",
+            "ls ~/.gemini/config",
+            "cargo test -- agy_helper",
+        ];
+        for cmd in should_allow {
+            assert!(
+                guard.check_agent_cli_command(cmd, &extra).is_ok(),
+                "expected allowed: {cmd}"
+            );
+        }
     }
 }

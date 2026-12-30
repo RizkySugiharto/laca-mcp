@@ -1,6 +1,7 @@
 pub mod autostart;
 pub mod compress;
 pub mod config;
+pub mod lsp;
 pub mod mcp;
 pub mod oauth;
 pub mod rag;

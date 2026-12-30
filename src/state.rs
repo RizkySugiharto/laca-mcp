@@ -98,6 +98,18 @@ pub struct TaskSummary {
     pub total_lines: usize,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_event_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_event_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskFullDetail {
+    pub summary: TaskSummary,
+    pub output_lines: Vec<String>,
+    pub output_truncated: bool,
+    pub final_result: Option<String>,
 }
 
 pub struct ManagedTask {
@@ -111,6 +123,8 @@ pub struct ManagedTask {
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
     pub final_result: Option<String>,
+    pub origin_event_id: Option<u64>,
+    pub completion_event_id: Option<u64>,
     pub cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
     pub notify: Arc<Notify>,
 }
@@ -154,6 +168,8 @@ impl BackgroundTaskManager {
             started_at: Utc::now(),
             finished_at: None,
             final_result: None,
+            origin_event_id: None,
+            completion_event_id: None,
             cancel_tx: Some(cancel_tx),
             notify: notify.clone(),
         };
@@ -286,8 +302,66 @@ impl BackgroundTaskManager {
             total_lines: task.output_lines.len(),
             started_at: task.started_at,
             finished_at: task.finished_at,
+            origin_event_id: task.origin_event_id,
+            completion_event_id: task.completion_event_id,
         };
         Ok((summary, lines, task.final_result.clone()))
+    }
+
+    pub fn set_origin_event_id(&self, task_id: &str, event_id: u64) {
+        if let Some(task) = self.tasks.write().get_mut(task_id)
+            && task.origin_event_id.is_none()
+        {
+            task.origin_event_id = Some(event_id);
+        }
+    }
+
+    pub fn set_completion_event_id(&self, task_id: &str, event_id: u64) {
+        if let Some(task) = self.tasks.write().get_mut(task_id) {
+            task.completion_event_id = Some(event_id);
+        }
+    }
+
+    /// Link any background tasks spawned during a `tools/call` invocation (or referenced in its
+    /// output text) to that invocation's audit event ID.
+    pub fn link_origin_event(&self, call_started_at: DateTime<Utc>, event_id: u64, output_text: &str) {
+        let mut map = self.tasks.write();
+        for task in map.values_mut() {
+            if task.origin_event_id.is_none()
+                && (task.started_at >= call_started_at || output_text.contains(&task.task_id))
+            {
+                task.origin_event_id = Some(event_id);
+            }
+        }
+    }
+
+    pub fn get_full_detail(&self, task_id: &str) -> Option<TaskFullDetail> {
+        const MAX_DETAIL_LINES: usize = 500;
+        self.tasks.read().get(task_id).map(|t| {
+            let total = t.output_lines.len();
+            let (output_lines, output_truncated) = if total > MAX_DETAIL_LINES {
+                (t.output_lines[total - MAX_DETAIL_LINES..].to_vec(), true)
+            } else {
+                (t.output_lines.clone(), false)
+            };
+            TaskFullDetail {
+                summary: TaskSummary {
+                    task_id: t.task_id.clone(),
+                    kind: t.kind.clone(),
+                    description: t.description.clone(),
+                    status: t.status.clone(),
+                    exit_code: t.exit_code,
+                    total_lines: total,
+                    started_at: t.started_at,
+                    finished_at: t.finished_at,
+                    origin_event_id: t.origin_event_id,
+                    completion_event_id: t.completion_event_id,
+                },
+                output_lines,
+                output_truncated,
+                final_result: t.final_result.clone(),
+            }
+        })
     }
 
     pub fn list(&self) -> Vec<TaskSummary> {
@@ -304,6 +378,8 @@ impl BackgroundTaskManager {
                 total_lines: t.output_lines.len(),
                 started_at: t.started_at,
                 finished_at: t.finished_at,
+                origin_event_id: t.origin_event_id,
+                completion_event_id: t.completion_event_id,
             })
             .collect();
         out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
@@ -322,6 +398,8 @@ impl BackgroundTaskManager {
                     total_lines: t.output_lines.len(),
                     started_at: t.started_at,
                     finished_at: t.finished_at,
+                    origin_event_id: t.origin_event_id,
+                    completion_event_id: t.completion_event_id,
                 },
                 t.final_result.clone(),
             )
@@ -507,6 +585,7 @@ pub struct AppState {
     pub spillovers: Arc<SpilloverStore>,
     pub skills: RwLock<SkillRegistry>,
     pub downstream: Arc<DownstreamMcpHub>,
+    pub lsp: Arc<crate::lsp::LspManager>,
     pub sessions: RwLock<HashMap<String, SessionState>>,
     pub bg_tasks: Arc<BackgroundTaskManager>,
     pub tunnel_status: RwLock<TunnelStatus>,
@@ -585,7 +664,9 @@ impl AppState {
             ..Default::default()
         };
 
-        Ok(Arc::new(Self {
+        let lsp = Arc::new(crate::lsp::LspManager::new());
+
+        let state = Arc::new(Self {
             data_dir,
             default_cwd,
             config: RwLock::new(config),
@@ -594,6 +675,7 @@ impl AppState {
             spillovers,
             skills: RwLock::new(skills),
             downstream,
+            lsp,
             sessions: RwLock::new(sessions),
             bg_tasks: Arc::new(BackgroundTaskManager::new()),
             tunnel_status: RwLock::new(initial_tunnel),
@@ -605,7 +687,27 @@ impl AppState {
             update_job: Arc::new(RwLock::new(None)),
             restart_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             restart_notify: Arc::new(tokio::sync::Notify::new()),
-        }))
+        });
+
+        // Background LSP idle-reaper task (runs only if a Tokio runtime is active)
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak_state = Arc::downgrade(&state);
+            handle.spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let Some(st) = weak_state.upgrade() else {
+                        break;
+                    };
+                    let idle_secs = st.config.read().lsp.idle_timeout_secs;
+                    st.lsp.reap_idle(idle_secs).await;
+                }
+            });
+        }
+
+        Ok(state)
     }
 
     /// Increment the rolling per-client web prompt tool-call counter (disabled on `stdio-*`
@@ -683,7 +785,7 @@ impl AppState {
         };
         let status_word = if succeeded { "completed" } else { "failed" };
         let short_desc: String = description.chars().take(100).collect();
-        self.record_event_with_detail(
+        let completion_ev_id = self.record_event_with_detail(
             kind,
             format!("{kind_label} {task_id} {status_word}: {short_desc}"),
             None,
@@ -703,6 +805,8 @@ impl AppState {
                 }))),
             }),
         );
+        self.bg_tasks
+            .set_completion_event_id(task_id, completion_ev_id);
 
         let should_notify = self.config.read().agent.notify_on_complete
             && std::env::var("LACA_NO_DESKTOP_NOTIFY").is_err();

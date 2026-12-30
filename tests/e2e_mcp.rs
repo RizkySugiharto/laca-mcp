@@ -305,6 +305,7 @@ async fn full_gemini_web_oauth_and_12_tool_e2e_flow() {
         "Edit",
         "Glob",
         "Grep",
+        "LSP",
         "McpBatch",
         "McpScript",
         "Monitor",
@@ -2503,12 +2504,12 @@ async fn tools_explorer_and_update_reminder_loopback_apis() {
         .json()
         .await
         .unwrap();
-    assert_eq!(st["laca_tools_count"], 15);
-    assert_eq!(st["builtin_tools_count"], 4);
+    assert_eq!(st["laca_tools_count"], 16);
+    assert_eq!(st["builtin_tools_count"], 5);
     assert_eq!(st["update_check_interval_minutes"], 10);
     assert!(st.get("laca_tools").is_none());
 
-    // 3. GET /api/local/tools returns LACA server info, 15 top-level tools, and 4 built-ins
+    // 3. GET /api/local/tools returns LACA server info, 16 top-level tools, and 5 built-ins
     let cat: Value = client
         .get(format!("{base}/api/local/tools"))
         .send()
@@ -2518,16 +2519,16 @@ async fn tools_explorer_and_update_reminder_loopback_apis() {
         .await
         .unwrap();
     assert_eq!(cat["laca_server"]["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(cat["laca_server"]["laca_tools_count"], 15);
-    assert_eq!(cat["laca_server"]["builtin_tools_count"], 4);
+    assert_eq!(cat["laca_server"]["laca_tools_count"], 16);
+    assert_eq!(cat["laca_server"]["builtin_tools_count"], 5);
     assert!(
         !cat["laca_server"]["instructions"]
             .as_str()
             .unwrap_or("")
             .is_empty()
     );
-    assert_eq!(cat["laca_tools"].as_array().unwrap().len(), 15);
-    assert_eq!(cat["builtin_tools"].as_array().unwrap().len(), 4);
+    assert_eq!(cat["laca_tools"].as_array().unwrap().len(), 16);
+    assert_eq!(cat["builtin_tools"].as_array().unwrap().len(), 5);
     let batch_tool = cat["laca_tools"]
         .as_array()
         .unwrap()
@@ -2546,7 +2547,7 @@ async fn tools_explorer_and_update_reminder_loopback_apis() {
         .json()
         .await
         .unwrap();
-    assert_eq!(cat_laca["laca_tools"].as_array().unwrap().len(), 15);
+    assert_eq!(cat_laca["laca_tools"].as_array().unwrap().len(), 16);
     assert_eq!(cat_laca["builtin_tools"].as_array().unwrap().len(), 0);
     assert_eq!(cat_laca["downstream_servers"].as_array().unwrap().len(), 0);
 
@@ -2559,7 +2560,7 @@ async fn tools_explorer_and_update_reminder_loopback_apis() {
         .await
         .unwrap();
     assert_eq!(cat_builtin["laca_tools"].as_array().unwrap().len(), 0);
-    assert_eq!(cat_builtin["builtin_tools"].as_array().unwrap().len(), 4);
+    assert_eq!(cat_builtin["builtin_tools"].as_array().unwrap().len(), 5);
 
     // 4. Seed update_check.json and verify /api/local/update/status & dismiss/restore toggle
     let cache = json!({
@@ -2627,4 +2628,554 @@ async fn tools_explorer_and_update_reminder_loopback_apis() {
     assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
     let body: Value = conflict.json().await.unwrap();
     assert_eq!(body["ok"], false);
+}
+
+#[tokio::test]
+async fn e2e_lsp_tool_all_10_operations_batch_and_edit_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    // Minimal compliant JSON-RPC 2.0 Content-Length mock LSP server in Node.js
+    let mock_lsp_js = workspace.join("mock_lsp.cjs");
+    std::fs::write(
+        &mock_lsp_js,
+        r##"
+const fs = require('fs');
+const logPath = process.env.MOCK_LSP_LOG;
+let buf = Buffer.alloc(0);
+
+function send(msg) {
+  const body = Buffer.from(JSON.stringify(msg), 'utf8');
+  const header = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, 'utf8');
+  process.stdout.write(Buffer.concat([header, body]));
+}
+
+function logEvent(ev) {
+  if (logPath) fs.appendFileSync(logPath, JSON.stringify(ev) + '\n');
+}
+
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (true) {
+    const idx = buf.indexOf('\r\n\r\n');
+    if (idx === -1) break;
+    const hdr = buf.slice(0, idx).toString('utf8');
+    const m = /content-length:\s*(\d+)/i.exec(hdr);
+    if (!m) { buf = buf.slice(idx + 4); continue; }
+    const len = parseInt(m[1], 10);
+    if (buf.length < idx + 4 + len) break;
+    const body = buf.slice(idx + 4, idx + 4 + len).toString('utf8');
+    buf = buf.slice(idx + 4 + len);
+    const msg = JSON.parse(body);
+    handle(msg);
+  }
+});
+
+let lastUri = '';
+function handle(msg) {
+  logEvent({ method: msg.method, id: msg.id });
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: { textDocumentSync: 1, hoverProvider: true, definitionProvider: true, referencesProvider: true, documentSymbolProvider: true, workspaceSymbolProvider: true, implementationProvider: true, callHierarchyProvider: true } } });
+  } else if (msg.method === 'textDocument/didOpen') {
+    lastUri = msg.params.textDocument.uri;
+    send({
+      jsonrpc: '2.0',
+      method: 'textDocument/publishDiagnostics',
+      params: {
+        uri: lastUri,
+        diagnostics: [
+          { severity: 2, range: { start: { line: 1, character: 0 }, end: { line: 1, character: 5 } }, source: 'mock-lsp', code: 'W01', message: 'mock warning' },
+          { severity: 1, range: { start: { line: 0, character: 4 }, end: { line: 0, character: 10 } }, source: 'mock-lsp', code: 'E01', message: 'mock error' }
+        ]
+      }
+    });
+  } else if (msg.method === 'textDocument/definition') {
+    send({ jsonrpc: '2.0', id: msg.id, result: [{ uri: msg.params.textDocument.uri, range: { start: { line: 0, character: 3 }, end: { line: 0, character: 9 } } }] });
+  } else if (msg.method === 'textDocument/implementation') {
+    send({ jsonrpc: '2.0', id: msg.id, result: [{ targetUri: msg.params.textDocument.uri, targetSelectionRange: { start: { line: 2, character: 0 }, end: { line: 2, character: 8 } }, targetRange: { start: { line: 2, character: 0 }, end: { line: 2, character: 8 } } }] });
+  } else if (msg.method === 'textDocument/references') {
+    send({ jsonrpc: '2.0', id: msg.id, result: [
+      { uri: msg.params.textDocument.uri, range: { start: { line: 0, character: 3 }, end: { line: 0, character: 9 } } },
+      { uri: msg.params.textDocument.uri, range: { start: { line: 4, character: 2 }, end: { line: 4, character: 8 } } }
+    ] });
+  } else if (msg.method === 'textDocument/hover') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { contents: { kind: 'markdown', value: '```mock\nfn greet(name: str) -> str\n```' }, range: { start: { line: 0, character: 3 }, end: { line: 0, character: 8 } } } });
+  } else if (msg.method === 'textDocument/documentSymbol') {
+    send({ jsonrpc: '2.0', id: msg.id, result: [{ name: 'greet', kind: 12, detail: 'fn(str) -> str', range: { start: { line: 0, character: 0 }, end: { line: 3, character: 1 } }, selectionRange: { start: { line: 0, character: 3 }, end: { line: 0, character: 8 } }, children: [{ name: 'inner', kind: 13, range: { start: { line: 1, character: 2 }, end: { line: 1, character: 7 } }, selectionRange: { start: { line: 1, character: 2 }, end: { line: 1, character: 7 } } }] }] });
+  } else if (msg.method === 'workspace/symbol') {
+    const q = (msg.params && msg.params.query) || '';
+    send({ jsonrpc: '2.0', id: msg.id, result: [{ name: q ? `matched_${q}` : 'greet', kind: 12, containerName: 'sample', location: { uri: lastUri, range: { start: { line: 0, character: 3 }, end: { line: 0, character: 8 } } } }] });
+  } else if (msg.method === 'textDocument/prepareCallHierarchy') {
+    send({ jsonrpc: '2.0', id: msg.id, result: [{ name: 'greet', kind: 12, uri: msg.params.textDocument.uri, range: { start: { line: 0, character: 0 }, end: { line: 3, character: 1 } }, selectionRange: { start: { line: 0, character: 3 }, end: { line: 0, character: 8 } } }] });
+  } else if (msg.method === 'callHierarchy/incomingCalls') {
+    send({ jsonrpc: '2.0', id: msg.id, result: [{ from: { name: 'main', kind: 12, uri: lastUri, range: { start: { line: 4, character: 0 }, end: { line: 6, character: 1 } }, selectionRange: { start: { line: 4, character: 3 }, end: { line: 4, character: 7 } } }, fromRanges: [{ start: { line: 5, character: 2 }, end: { line: 5, character: 7 } }] }] });
+  } else if (msg.method === 'callHierarchy/outgoingCalls') {
+    send({ jsonrpc: '2.0', id: msg.id, result: [{ to: { name: 'helper', kind: 12, uri: lastUri, range: { start: { line: 8, character: 0 }, end: { line: 9, character: 1 } }, selectionRange: { start: { line: 8, character: 3 }, end: { line: 8, character: 9 } } }, fromRanges: [{ start: { line: 1, character: 2 }, end: { line: 1, character: 8 } }] }] });
+  } else if (msg.method === 'shutdown') {
+    send({ jsonrpc: '2.0', id: msg.id, result: null });
+  } else if (msg.method === 'exit') {
+    process.exit(0);
+  }
+}
+"##,
+    )
+    .unwrap();
+
+    let lsp_log = workspace.join("lsp_events.jsonl");
+    let sample_file = workspace.join("demo.mocklang");
+    std::fs::write(&sample_file, "fn greet() {\n  helper();\n}\n\nfn main() {\n  greet();\n}\n").unwrap();
+
+    // Configure via Claude-Code-compatible project `.lsp.json`!
+    std::fs::write(
+        workspace.join(".lsp.json"),
+        serde_json::to_string_pretty(&json!({
+            "mock-lsp": {
+                "command": "node",
+                "args": [mock_lsp_js.to_string_lossy()],
+                "extensionToLanguage": { ".mocklang": "mocklang" },
+                "env": { "MOCK_LSP_LOG": lsp_log.to_string_lossy() }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cfg = AppConfig::default();
+    let state = AppState::build_with_cwd(dir.path().to_path_buf(), cfg, workspace.clone()).unwrap();
+    let sid = "stdio-lsp-test";
+
+    // Test all 10 operations (including batched calls[] and workspaceSymbol with query)
+    let def_out = laca::tools::call_tool(
+        state.clone(),
+        sid,
+        "LSP",
+        json!({ "operation": "goToDefinition", "filePath": sample_file.to_string_lossy(), "line": 1, "character": 4 }),
+    )
+    .await
+    .unwrap();
+    assert!(def_out.contains("Defined in demo.mocklang:1:4"), "got: {def_out}");
+
+    let batch_out = laca::tools::call_tool(
+        state.clone(),
+        sid,
+        "LSP",
+        json!({
+            "calls": [
+                { "operation": "findReferences", "filePath": sample_file.to_string_lossy(), "line": 1, "character": 4 },
+                { "operation": "hover", "filePath": sample_file.to_string_lossy(), "line": 1, "character": 4 },
+                { "operation": "documentSymbol", "filePath": sample_file.to_string_lossy() },
+                { "operation": "workspaceSymbol", "filePath": sample_file.to_string_lossy(), "query": "greet" },
+                { "operation": "goToImplementation", "filePath": sample_file.to_string_lossy(), "line": 1, "character": 4 },
+                { "operation": "prepareCallHierarchy", "filePath": sample_file.to_string_lossy(), "line": 1, "character": 4 },
+                { "operation": "incomingCalls", "filePath": sample_file.to_string_lossy(), "line": 1, "character": 4 },
+                { "operation": "outgoingCalls", "filePath": sample_file.to_string_lossy(), "line": 1, "character": 4 },
+                { "operation": "diagnostics", "filePath": sample_file.to_string_lossy() }
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert!(batch_out.contains("Found 2 references"), "got: {batch_out}");
+    assert!(batch_out.contains("fn greet(name: str) -> str"), "got: {batch_out}");
+    assert!(batch_out.contains("greet (Function)"), "got: {batch_out}");
+    assert!(batch_out.contains("matched_greet (Function)"), "got: {batch_out}");
+    assert!(batch_out.contains("Implemented in demo.mocklang:3:1"), "got: {batch_out}");
+    assert!(batch_out.contains("Call hierarchy item: greet"), "got: {batch_out}");
+    assert!(batch_out.contains("main (Function) - Line 5 [calls at: 6:3]"), "got: {batch_out}");
+    assert!(batch_out.contains("helper (Function) - Line 9 [called from: 2:3]"), "got: {batch_out}");
+    assert!(batch_out.contains("[Error] Line 1:5 [mock-lsp E01]: mock error"), "got: {batch_out}");
+
+    // Edit file via LACA Edit tool -> verify automatic textDocument/didChange + didSave sync!
+    let _ = laca::tools::call_tool(
+        state.clone(),
+        sid,
+        "Read",
+        json!({ "file_path": sample_file.to_string_lossy() }),
+    )
+    .await
+    .unwrap();
+    let _ = laca::tools::call_tool(
+        state.clone(),
+        sid,
+        "Edit",
+        json!({
+            "file_path": sample_file.to_string_lossy(),
+            "old_string": "helper();",
+            "new_string": "helper_v2();"
+        }),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let log_text = std::fs::read_to_string(&lsp_log).unwrap();
+    assert!(log_text.contains("\"textDocument/didOpen\""), "log: {log_text}");
+    assert!(log_text.contains("\"textDocument/didChange\""), "log: {log_text}");
+    assert!(log_text.contains("\"textDocument/didSave\""), "log: {log_text}");
+
+    state.lsp.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn e2e_task_detail_event_linkage_and_field_terminal_viewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = AppConfig::default();
+    let state = AppState::build(dir.path().to_path_buf(), cfg).unwrap();
+
+    // Register a background task, link an origin event, push lines, and record completion event
+    let (cancel_tx, _cancel_rx) = tokio::sync::oneshot::channel();
+    let (task_id, _notify) = state.bg_tasks.register(
+        "sh",
+        laca::state::TaskKind::Shell,
+        "echo hello terminal".to_string(),
+        cancel_tx,
+    );
+    let origin_id = state.record_event_with_detail(
+        "mcp.tools/call",
+        "Bash ok (backgrounded)",
+        None,
+        Some(12),
+        false,
+        Some(laca::state::AuditEventDetail {
+            method: Some("tools/call".into()),
+            tool_name: Some("Bash".into()),
+            session_id: Some("client:test".into()),
+            request: Some(laca::state::AuditEventPayload::from_json(json!({ "command": "echo hello terminal" }))),
+            response: Some(laca::state::AuditEventPayload::from_json(json!({ "task_id": task_id }))),
+        }),
+    );
+    state.bg_tasks.set_origin_event_id(&task_id, origin_id);
+    state.bg_tasks.push_line(&task_id, "line one from task".into());
+    state.bg_tasks.finish(
+        &task_id,
+        laca::state::TaskStatus::Completed,
+        Some(0),
+        Some("done output".into()),
+    );
+    state.notify_background_task_completion(&task_id, "Bash", "echo hello terminal", true, "done output");
+
+    let app = laca::mcp::http::build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Dashboard HTML includes Field Terminal Viewer tab (no JS Console) & Tasks detail column
+    let html = client.get(format!("{base}/")).send().await.unwrap().text().await.unwrap();
+    assert!(html.contains("data-event-tab=\"terminal\""));
+    assert!(html.contains("id=\"event-term-shell\""));
+    assert!(html.contains("id=\"term-field-select\""));
+    assert!(html.contains("data-open-task-id"));
+    assert!(!html.contains("data-event-tab=\"js\""));
+
+    // 2. /api/local/tasks/{task_id}/detail returns origin, completion, and live_task payloads
+    let td: Value = client
+        .get(format!("{base}/api/local/tasks/{task_id}/detail"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(td["ok"], true);
+    assert_eq!(td["task"]["task_id"], task_id);
+    assert_eq!(td["task"]["origin_event_id"], origin_id);
+    assert!(td["task"]["completion_event_id"].as_u64().is_some());
+    assert_eq!(td["origin_event"]["event"]["id"], origin_id);
+    assert!(td["completion_event"]["event"]["id"].as_u64().is_some());
+    assert_eq!(td["live_task"]["detail"]["response"]["data"]["output_lines"][0], "line one from task");
+
+    // 3. Loopback isolation invariant: proxied requests to task detail MUST return 403 Forbidden
+    let proxied = client
+        .get(format!("{base}/api/local/tasks/{task_id}/detail"))
+        .header("X-Forwarded-For", "203.0.113.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxied.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 4. builtin__web_search validation through ToolSearch
+    let err = laca::tools::call_tool(
+        state.clone(),
+        "stdio-web-test",
+        "ToolSearch",
+        json!({ "invoke_tool": "builtin__web_search", "invoke_args": { "query": "a" } }),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("at least 2 characters"));
+}
+
+#[tokio::test]
+async fn e2e_mcp_script_variadic_log_and_hardened_sdk() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = AppConfig::default();
+    let state = AppState::build(dir.path().to_path_buf(), cfg).unwrap();
+
+    // Python: variadic mcp.log(*args, level=..., **kwargs), positional mcp.tools, checkpoint read/write + camelCase alias, kwargs mcp.result
+    let py_out = laca::tools::call_tool(
+        state.clone(),
+        "stdio-sdk-py",
+        "McpScript",
+        json!({
+            "language": "python",
+            "code": r#"
+mcp.log("step", 1, {"items": [1, 2]}, status="ok", level="info")
+mcp.log(message="kw-only-msg")
+tools = mcp.tools("list", 10)
+mcp.checkpoint("sdk_test_key", {"n": 42})
+v1 = mcp.checkpoint("sdk_test_key")
+v2 = mcp.getCheckpoint("sdk_test_key")
+deleted = mcp.deleteCheckpoint("sdk_test_key")
+mcp.sleep(1)
+mcp.sleep(seconds=0.001)
+help_txt = mcp.help()
+mcp.result(v1=v1, v2=v2, deleted=deleted, has_help=("mcp.log" in help_txt), tools_ok=tools.ok)
+"#
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(py_out.contains("status=Completed"), "py_out: {py_out}");
+    assert!(py_out.contains("\"has_help\": true"), "py_out: {py_out}");
+    assert!(py_out.contains("\"deleted\": true"), "py_out: {py_out}");
+    assert!(py_out.contains("\"n\": 42"), "py_out: {py_out}");
+
+    // JavaScript: variadic mcp.log(...args), checkpoint read/write + snake_case aliases
+    let js_out = laca::tools::call_tool(
+        state.clone(),
+        "stdio-sdk-js",
+        "McpScript",
+        json!({
+            "language": "javascript",
+            "code": r#"
+await mcp.log("js-step", 2, { nested: true });
+await mcp.checkpoint("js_k", { ok: 1 });
+const a = await mcp.checkpoint("js_k");
+const b = await mcp.get_checkpoint("js_k");
+const del = await mcp.delete_checkpoint("js_k");
+return { a, b, del, hasHelp: mcp.help().includes("mcp.log") };
+"#
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(js_out.contains("status=Completed"), "js_out: {js_out}");
+    assert!(js_out.contains("\"hasHelp\": true"), "js_out: {js_out}");
+    assert!(js_out.contains("\"del\": true"), "js_out: {js_out}");
+
+    // Verify variadic mcp.log(...) lines reached BackgroundTaskManager output_lines for both runs
+    let all_lines: String = state
+        .bg_tasks
+        .list()
+        .iter()
+        .filter_map(|t| state.bg_tasks.get_full_detail(&t.task_id))
+        .flat_map(|d| d.output_lines)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        all_lines.contains("[INFO] step 1 {\"items\": [1, 2]} status=ok"),
+        "all_lines: {all_lines}"
+    );
+    assert!(all_lines.contains("kw-only-msg"), "all_lines: {all_lines}");
+    assert!(
+        all_lines.contains("js-step 2 {\"nested\":true}"),
+        "all_lines: {all_lines}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_agent_toggle_and_local_cli_blocker() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.server.require_oauth = false;
+    let (base, state) = spawn_test_server(cfg, dir.path(), dir.path()).await;
+    let client = reqwest::Client::new();
+
+    // 1. Proxied request to POST /api/local/agent-policy must return 403 Forbidden
+    let proxied = client
+        .post(format!("{base}/api/local/agent-policy"))
+        .header("x-forwarded-for", "203.0.113.9")
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxied.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 2. Default state: agent enabled, local CLI backends blocked
+    let status: Value = client
+        .get(format!("{base}/api/local/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["agent_enabled"], json!(true));
+    assert_eq!(status["allow_cli_backends"], json!(false));
+
+    // 3. With allow_cli_backends = false: Bash blocks local agent CLIs, allows harmless mentions
+    let blocked_bash = laca::tools::call_tool(
+        state.clone(),
+        "cli-guard-sess",
+        "Bash",
+        json!({ "command": "agy -p hello" }),
+    )
+    .await;
+    assert!(blocked_bash.is_err());
+    assert!(format!("{:#}", blocked_bash.unwrap_err()).contains("allow_cli_backends = false"));
+
+    let blocked_mon = laca::tools::call_tool(
+        state.clone(),
+        "cli-guard-sess",
+        "Monitor",
+        json!({ "action": "start", "command": "npx @anthropic-ai/claude-code -p test" }),
+    )
+    .await;
+    assert!(blocked_mon.is_err());
+
+    let allowed_bash = laca::tools::call_tool(
+        state.clone(),
+        "cli-guard-sess",
+        "Bash",
+        json!({ "command": "echo claude agy gemini" }),
+    )
+    .await;
+    assert!(allowed_bash.is_ok(), "harmless echo failed: {allowed_bash:?}");
+
+    // 4. Explicit CLI backend request in Agent is rejected when allow_cli_backends = false
+    let blocked_cli_agent = laca::tools::call_tool(
+        state.clone(),
+        "cli-guard-sess",
+        "Agent",
+        json!({ "action": "run", "backend": "agy", "prompt": "hi" }),
+    )
+    .await;
+    assert!(blocked_cli_agent.is_err());
+    assert!(format!("{:#}", blocked_cli_agent.unwrap_err()).contains("allow_cli_backends = false"));
+
+    // 5. Disable Agent tool live via POST /api/local/agent-policy (persists to config.toml)
+    let toggled_off: Value = client
+        .post(format!("{base}/api/local/agent-policy"))
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(toggled_off["ok"], json!(true));
+    assert_eq!(toggled_off["agent_enabled"], json!(false));
+
+    let reloaded = AppConfig::load_or_default(dir.path()).unwrap();
+    assert!(!reloaded.agent.enabled);
+    assert!(!reloaded.agent.allow_cli_backends);
+
+    // 6. tools/list keeps static 16-tool surface and marks Agent as [DISABLED]
+    let list_res = mcp_call(&client, &base, "", "cli-guard-sess", "tools/list", json!({})).await;
+    let tools = list_res["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 16);
+    let agent_def = tools
+        .iter()
+        .find(|t| t["name"] == "Agent")
+        .expect("Agent tool stays in static 16-tool catalog");
+    assert!(
+        agent_def["description"]
+            .as_str()
+            .unwrap()
+            .contains("[DISABLED")
+    );
+
+    // 7. initialize.instructions stops recommending Agent when disabled
+    let instr = laca::mcp::instructions::build_server_instructions(&state);
+    assert!(instr.contains("`Agent` TOOL IS DISABLED"));
+    assert!(!instr.contains("Call `Agent` on Call #1"));
+
+    // 8. /api/local/tools marks Agent tool state="disabled"
+    let catalog: Value = client
+        .get(format!("{base}/api/local/tools?server=laca"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(catalog["laca_server"]["agent_enabled"], json!(false));
+    let agent_cat = catalog["laca_tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "Agent")
+        .unwrap();
+    assert_eq!(agent_cat["state"], json!("disabled"));
+
+    // 9. Agent(action="run") rejected directly AND inside Batch; Agent(action="list") still allowed
+    let direct_run = laca::tools::call_tool(
+        state.clone(),
+        "cli-guard-sess",
+        "Agent",
+        json!({ "action": "run", "prompt": "do something" }),
+    )
+    .await;
+    assert!(direct_run.is_err());
+    assert!(format!("{:#}", direct_run.unwrap_err()).contains("agent.enabled = false"));
+
+    let batch_run = laca::tools::call_tool(
+        state.clone(),
+        "cli-guard-sess",
+        "Batch",
+        json!({
+            "steps": [{ "tool": "Agent", "arguments": { "action": "run", "prompt": "nested" } }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        batch_run.contains("agent.enabled = false"),
+        "expected Batch Agent call rejection, got: {batch_run}"
+    );
+
+    let list_ok = laca::tools::call_tool(
+        state.clone(),
+        "cli-guard-sess",
+        "Agent",
+        json!({ "action": "list" }),
+    )
+    .await;
+    assert!(list_ok.is_ok(), "Agent list should remain usable when disabled");
+
+    // 10. Dashboard HTML contains the new Agent policy controls
+    let html = client
+        .get(format!("{base}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("btn-toggle-agent-card"));
+    assert!(html.contains("btn-toggle-cli-card"));
+    assert!(html.contains("/api/local/agent-policy"));
+
+    // 11. Re-enable both flags cleanly
+    let toggled_on: Value = client
+        .post(format!("{base}/api/local/agent-policy"))
+        .json(&json!({ "enabled": true, "allow_cli_backends": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(toggled_on["agent_enabled"], json!(true));
+    assert_eq!(toggled_on["allow_cli_backends"], json!(true));
 }

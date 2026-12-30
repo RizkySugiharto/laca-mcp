@@ -128,8 +128,16 @@ pub async fn dispatch_rpc(
         }
         "ping" => Ok(json!({})),
         "tools/list" => {
-            let trust = state.config.read().security.trust_annotations;
-            let list = tools::list_tool_definitions(trust);
+            let (trust, agent_enabled, allow_cli_backends) = {
+                let cfg = state.config.read();
+                (
+                    cfg.security.trust_annotations,
+                    cfg.agent.enabled,
+                    cfg.agent.allow_cli_backends,
+                )
+            };
+            let list =
+                tools::list_tool_definitions_for_config(trust, agent_enabled, allow_cli_backends);
             let response_val = json!({ "tools": list });
             state.record_event_with_detail(
                 "mcp.tools/list",
@@ -169,6 +177,7 @@ pub async fn dispatch_rpc(
                 "arguments": args.clone(),
             }));
 
+            let call_started_utc = chrono::Utc::now();
             let web_call_count = state.record_web_tool_call(session_id);
             let call_res = tools::call_tool(state.clone(), session_id, &name, args).await;
             let elapsed = started.elapsed().as_millis() as u64;
@@ -201,7 +210,7 @@ pub async fn dispatch_rpc(
                         "content": [{ "type": "text", "text": output_text }],
                         "isError": false
                     });
-                    state.record_event_with_detail(
+                    let ev_id = state.record_event_with_detail(
                         "mcp.tools/call",
                         format!("{name} ok ({} chars)", output_text.len()),
                         client_ua,
@@ -215,6 +224,9 @@ pub async fn dispatch_rpc(
                             response: Some(AuditEventPayload::from_json(response_val.clone())),
                         }),
                     );
+                    state
+                        .bg_tasks
+                        .link_origin_event(call_started_utc, ev_id, &output_text);
                     Ok(response_val)
                 }
                 Err(err) => {
@@ -227,7 +239,7 @@ pub async fn dispatch_rpc(
                         "content": [{ "type": "text", "text": err_text }],
                         "isError": true
                     });
-                    state.record_event_with_detail(
+                    let ev_id = state.record_event_with_detail(
                         "mcp.tools/call",
                         format!("{name} error: {}", msg.chars().take(160).collect::<String>()),
                         client_ua,
@@ -241,6 +253,9 @@ pub async fn dispatch_rpc(
                             response: Some(AuditEventPayload::from_json(response_val.clone())),
                         }),
                     );
+                    state
+                        .bg_tasks
+                        .link_origin_event(call_started_utc, ev_id, &err_text);
                     Ok(response_val)
                 }
             }

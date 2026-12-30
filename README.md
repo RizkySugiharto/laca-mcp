@@ -15,7 +15,7 @@ Single Rust binary. Built-in OAuth 2.1 security. Automated Tailscale Funnel or C
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-ff7a1a?style=flat-square" alt="License: PolyForm Noncommercial 1.0.0" /></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built%20with-Rust%202024-0f0f0f?style=flat-square&logo=rust&logoColor=ff7a1a" alt="Built with Rust" /></a>
   <a href="docs/protocols-oauth-mcp.md"><img src="https://img.shields.io/badge/MCP-Streamable%20HTTP%20%2B%20Stdio-151515?style=flat-square" alt="MCP Streamable HTTP and Stdio" /></a>
-  <a href="docs/tools-reference.md"><img src="https://img.shields.io/badge/Tools-15%20Hybrid%20%2B%20Code%20Mode-4ade80?style=flat-square&labelColor=0f0f0f" alt="15 Hybrid Batch and Code Mode Tools" /></a>
+  <a href="docs/tools-reference.md"><img src="https://img.shields.io/badge/Tools-16%20Hybrid%20%2B%20LSP%20%2B%20Code%20Mode-4ade80?style=flat-square&labelColor=0f0f0f" alt="16 Hybrid Batch, LSP, and Code Mode Tools" /></a>
   <a href="docs/security-model.md"><img src="https://img.shields.io/badge/Auth-OAuth%202.1%20%2B%20PKCE%20%2B%20PIN-ff7a1a?style=flat-square&labelColor=0f0f0f" alt="OAuth 2.1 PKCE and 6-Digit PIN" /></a>
   <img src="https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-a3a29c?style=flat-square&labelColor=0f0f0f" alt="Supports Windows, macOS, and Linux" />
   <a href="https://github.com/RizkySugiharto/laca-mcp/actions"><img src="https://img.shields.io/badge/CI-Release%20Matrix-151515?style=flat-square&logo=githubactions&logoColor=f3f2ed" alt="Release Matrix" /></a>
@@ -62,7 +62,7 @@ Normally, web AI assistants like Gemini Web, ChatGPT Web, Claude Web, and Grok W
 
 1. A free tunnel (**Tailscale Funnel** or **Cloudflare Tunnel**) gives your computer a temporary or permanent `https://...` address without changing your home Wi-Fi router settings.
 2. **LACA** sits behind that address and blocks everyone who does not have your **OAuth 2.1 login token** (approved with a **6-digit PIN** that only you can see on your own screen).
-3. Once connected, Gemini Web, ChatGPT Web, Claude Web, or Grok Web can call **15 built-in tools** (grouped and batched so requests stay fast and avoid timeouts) to help you inspect projects, write or fix files, and run commands.
+3. Once connected, Gemini Web, ChatGPT Web, Claude Web, or Grok Web can call **16 built-in tools** (grouped and batched so requests stay fast and avoid timeouts) to help you inspect projects, query semantic code intelligence (`LSP`), search the web (`builtin__web_search`), write or fix files, and run commands.
 
 <p align="center">
   <img src="assets/architecture.svg" alt="LACA architecture showing Gemini Web connecting through Tailscale Funnel or Cloudflared HTTP/2 into the OAuth 2.1 gate, isolated loopback control plane, and 15-tool batch harness" width="100%" />
@@ -291,9 +291,9 @@ See [docs/configuration.md](docs/configuration.md) for all CLI flags, `config.to
 
 ## What LACA Can Do
 
-### The 15-Tool Hybrid Batch & Code Mode Harness
+### The 16-Tool Hybrid Batch, LSP & Code Mode Harness
 
-Gemini Web limits how many tool calls it can make per turn and enforces a ~60-second timeout. LACA keeps its surface frozen at **15 flat, batched tools** so complex, reactive, or multi-step jobs run locally in fewer web round trips:
+Gemini Web limits how many tool calls it can make per turn and enforces a ~60-second timeout. LACA keeps its surface frozen at **16 flat, batched tools** so complex, reactive, or multi-step jobs run locally in fewer web round trips:
 
 | Tool | Plain-English Role | Safety Mode (Default) |
 | :--- | :--- | :--- |
@@ -305,17 +305,20 @@ Gemini Web limits how many tool calls it can make per turn and enforces a ~60-se
 | **`Edit`** | Make targeted text replacements (up to 30 edits) with diff output | Asks confirmation |
 | **`Glob`** | Find files quickly by name pattern (respects `.gitignore`) | Read-only (auto-runs) |
 | **`Grep`** | Search text inside files using built-in parallel ripgrep | Read-only (auto-runs) |
-| **`Bash`** | Run terminal commands (auto-backgrounds long jobs before timeout) | Asks confirmation |
+| **`LSP`** | Semantic code intelligence (`goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol`, `goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`, `diagnostics`) with PATH auto-detection & parallel `calls[]` batching | Read-only (auto-runs) |
+| **`Bash`** | Run terminal commands (auto-backgrounds long jobs before timeout; blocks local agent CLIs by default) | Asks confirmation |
 | **`Monitor`** | Start, poll, list, or stop background jobs, promoted `mcp-*`/`script-*` tasks, and async agents | Asks confirmation |
 | **`RepoMap`** | Build a smart code outline using Tree-sitter (8 languages) + RAG | Read-only (auto-runs) |
 | **`Skill`** | Search and load local `SKILL.md` instruction guides | Read-only (auto-runs) |
 | **`snip`** | Inspect long truncated outputs and save working-memory notes | Read-only (auto-runs) |
-| **`ToolSearch`** | Compact-schema discovery (~5x smaller), deferred built-ins (`git_status`, `git_diff`, `file_undo`, `web_fetch`), and downstream MCP servers | External / ask |
-| **`Agent`** | Run a focused local autonomous subagent (unlimited turns option, multimodal screenshot vision, CLI/HTTP backends, optional git worktree isolation) | Asks confirmation |
+| **`ToolSearch`** | Compact-schema discovery (~5x smaller), 5 deferred built-ins (`git_status`, `git_diff`, `file_undo`, `web_fetch`, `web_search`), and downstream MCP servers | External / ask |
+| **`Agent`** | Run a focused local autonomous subagent (toggleable on/off; HTTP backends by default, local CLI backends blocked unless explicitly enabled; optional git worktree isolation) | Asks confirmation |
 
-### Key Updates & Optimizations (`v0.5.0` – `v0.6.0`)
+### Key Updates & Optimizations
 
-- **Tools Explorer (`Tools` tab + `laca tools`)**: Browse LACA's own server metadata (`server_name`, version, transport, counts, `trust_annotations`, shell, CWD, and generated `initialize.instructions`), all 15 top-level tools, 4 deferred built-ins, and cached/live downstream MCP tool schemas. Served lazily via strict-loopback `GET /api/local/tools` (so `/api/local/status` stays lightweight). Click any row to open the **Tool Detail** modal with parsed parameters, safety annotations, server instructions, syntax-tinted JSON `inputSchema`, and copy buttons. Also available from the CLI via `laca tools [--server <name>] [--json]`.
+- **`Agent` Tool Toggle & Local Agent CLI Blocker**: Ensure web agents actually use LACA instead of shelling out to local coding CLIs (`agy`, `openclaude`, `claude`, `codex`, `gemini`). By default, `[agent] allow_cli_backends = false` blocks local agent CLIs in both `Agent` backend fallback and command-position shell checks (`Bash`, `Monitor`, `Edit.verify_command`) — including full paths, Windows extensions, `cmd /c`, `powershell -Command`, and `npx` package runners — while keeping harmless mentions like `git commit -m "claude"` or `rg agy src/` allowed. You can also disable `Agent(action="run")` completely (preserving `status`/`stop`/`list` for in-flight jobs and keeping the static 16-tool surface) live without restarting from the dashboard (**`Tools`** tab policy strip, `Agent` row button, or **`LACA (This Server)`** card), `config.toml` (`[agent] enabled`, `allow_cli_backends`, `blocked_cli_binaries`), or CLI (`laca agent status | enable | disable | allow-cli | block-cli`).
+- **Tools Explorer (`Tools` tab + `laca tools`)**: Browse LACA's own server metadata (`server_name`, version, transport, counts, `trust_annotations`, shell, CWD, and generated `initialize.instructions`), all 16 top-level tools, 5 deferred built-ins (`builtin__web_search` included), and cached/live downstream MCP tool schemas. Served lazily via strict-loopback `GET /api/local/tools` (so `/api/local/status` stays lightweight). Click any row to open the **Tool Detail** modal with parsed parameters, safety annotations, server instructions, syntax-tinted JSON `inputSchema`, and copy buttons. Also available from the CLI via `laca tools [--server <name>] [--json]`.
+- **Event Field Terminal Viewer & Task-Event Linkage**: Click any event or task row (`JSON · #id` / `Inspect` in **Tasks & Sessions**) to open the **Event Detail** modal with a human-readable **`Terminal`** tab (object switcher `Response` | `Request` | `Raw JSON`, auto-discovered nested field dropdown, line numbers, wrap & `\n` unescape toggles, `Show Secrets` masking parity, and `Copy Terminal`).
 - **10-Minute ETag Update Reminder & Dashboard Self-Update**: While `laca start` runs, LACA checks GitHub Releases every **10 minutes** (configurable via `[update] check_interval_minutes`, minimum `5`) using `If-None-Match` ETags so unchanged checks preserve API quota. The topbar version pill and dismissible update banner display upgrade commands, collapsible release notes, **`Check Now`**, **`Dismiss`**, and an async **`Update Now`** button with channel-aware handling (`standalone` SHA-256 + `--version` smoke check + optional auto-restart, global `npm`, transient `npx` guidance, `cargo install`, and guarded `local_build`), live phase/log output, and shared `dismissed_version` with interactive CLI reminders (`laca update --dismiss`; `laca stdio` stays silent).
 - **Anti-Call-Limit & Discovery Optimizations**: Compact typed signatures in `ToolSearch` (~5x smaller than raw JSON schemas, reducing truncation and repeat calls), iterable JS `mcp.tools("<server>")` array ergonomics, rolling per-client HTTP call-budget telemetry (`budget_warn_at = 5`, `budget_handoff_at = 8`, `90s` idle reset) with graceful `Monitor` handoffs, and desktop notifications on background `Agent`/`McpScript` completion.
 - **Dashboard & Control-Plane Upgrades**: Per-server downstream MCP lifecycle controls (`Start`/`Stop`, `Restart`, persistent `Enable`/`Disable`, **`Tools`** jump button), pinned **`LACA (This Server)`** card inside **`OAuth & MCPs`**, per-client OAuth token count & **`Revoke`** button, framed lazy-loading **Event Detail** JSON modal with masked `Show Secrets` toggle, **Access Scopes** tab with native OS folder picker, and clean Windows console/output handling.
@@ -348,6 +351,7 @@ Because LACA links a cloud website to your computer, defense-in-depth is built i
 - **PathGuard Protection**: Blocks access to `oauth_state.json`, its temp files, and special OS devices (`/dev/*`, `/proc/*`, raw Windows device paths).
 - **Read-Before-Edit + Undo Stack**: Prevents blind overwrites of changed files and keeps the last 50 snapshots for rollback via `ToolSearch(invoke_tool="builtin__file_undo")`.
 - **Confirmation Cards by Default**: Mutating tools ask for your approval in Gemini Web unless you intentionally enable relaxed mode.
+- **Local Agent CLI Blocker (Default On)**: Blocks command-position invocations of `agy`, `openclaude`, `claude`, `codex`, `gemini` (plus configurable `agent.blocked_cli_binaries`) in `Bash`, `Monitor`, `Edit.verify_command`, and `Agent` fallback unless you explicitly opt in via the dashboard or `laca agent allow-cli`.
 - **One-Click Revoke All**: Open your local dashboard and click **Revoke All** to disconnect every client and rotate your PIN instantly.
 
 Read the full threat model in [docs/security-model.md](docs/security-model.md) and report vulnerabilities privately via [SECURITY.md](SECURITY.md).
@@ -422,7 +426,7 @@ Yes. LACA checks GitHub Releases every 10 minutes (with `If-None-Match` ETags) a
 | [docs/chatgpt-web-setup.md](docs/chatgpt-web-setup.md) | ChatGPT Web custom MCP server OAuth 2.1 DCR guide |
 | [docs/claude-web-setup.md](docs/claude-web-setup.md) | Claude Web custom connector OAuth 2.1 DCR guide |
 | [docs/grok-web-setup.md](docs/grok-web-setup.md) | Grok Web custom MCP connector OAuth 2.1 DCR guide |
-| [docs/tools-reference.md](docs/tools-reference.md) | Full reference for all 15 tools and deferred built-ins |
+| [docs/tools-reference.md](docs/tools-reference.md) | Full reference for all 16 tools and 5 deferred built-ins |
 | [docs/configuration.md](docs/configuration.md) | CLI commands, `config.toml`, env vars, stdio config |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Error codes (`1005`, `1178`, `1280`), tunnels, OAuth fixes |
 | [docs/architecture.md](docs/architecture.md) | System topology, crate layout, concurrency, release matrix |
@@ -430,7 +434,7 @@ Yes. LACA checks GitHub Releases every 10 minutes (with `If-None-Match` ETags) a
 | [docs/tunneling.md](docs/tunneling.md) | Tailscale Funnel state machine, watchdog, Cloudflared |
 | [docs/rag-repomap-skills.md](docs/rag-repomap-skills.md) | Tree-sitter RepoMap, PageRank, BM25/RRF, RTK spillover |
 | [docs/security-model.md](docs/security-model.md) | Threat model, `is_strict_local_request`, `PathGuard` |
-| [docs/adr/README.md](docs/adr/README.md) | Architecture Decision Records (`ADR-0001` to `ADR-0018`) |
+| [docs/adr/README.md](docs/adr/README.md) | Architecture Decision Records (`ADR-0001` to `ADR-0020`) |
 | [CONTEXT.md](CONTEXT.md) | Canonical domain model and invariants |
 | [AGENTS.md](AGENTS.md) | Rules and workflows for AI coding agents |
 | [llms.txt](llms.txt) | Machine-readable index for AI search engines and LLMs |

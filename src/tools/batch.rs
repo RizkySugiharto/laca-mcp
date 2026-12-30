@@ -54,7 +54,7 @@ struct StepOutcome {
 fn is_read_only_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "Read" | "Glob" | "Grep" | "RepoMap" | "Skill" | "snip"
+        "Read" | "Glob" | "Grep" | "LSP" | "RepoMap" | "Skill" | "snip"
     )
 }
 
@@ -441,6 +441,7 @@ async fn dispatch_leaf(
         "Edit" => tools::edit::execute(state, session_id, args).await,
         "Glob" => tools::glob::execute(state, session_id, args).await,
         "Grep" => tools::grep::execute(state, session_id, args).await,
+        "LSP" => tools::lsp_tool::execute(state, session_id, args).await,
         "Bash" => tools::bash::execute(state, session_id, args).await,
         "Monitor" => tools::monitor::execute(state, session_id, args).await,
         "RepoMap" => tools::repomap_tool::execute(state, session_id, args).await,
@@ -460,7 +461,7 @@ async fn dispatch_leaf(
                 .await
         }
         other => bail!(
-            "unsupported Batch step tool '{other}'. Allowed: Read, Write, Edit, Glob, Grep, Bash, Monitor, RepoMap, Skill, snip, ToolSearch, McpBatch, McpScript, mcp__<server>__<tool>, builtin__*"
+            "unsupported Batch step tool '{other}'. Allowed: Read, Write, Edit, Glob, Grep, LSP, Bash, Monitor, RepoMap, Skill, snip, ToolSearch, McpBatch, McpScript, mcp__<server>__<tool>, builtin__*"
         ),
     }
 }

@@ -4,6 +4,7 @@ pub mod batch;
 pub mod edit;
 pub mod glob;
 pub mod grep;
+pub mod lsp_tool;
 pub mod mcp_batch;
 pub mod mcp_script;
 pub mod monitor;
@@ -12,6 +13,7 @@ pub mod repomap_tool;
 pub mod skill_tool;
 pub mod snip;
 pub mod tool_search;
+pub mod web_search;
 pub mod write;
 
 use crate::state::AppState;
@@ -37,10 +39,20 @@ pub(crate) fn annotations(read_only: bool, destructive: bool, idempotent: bool, 
     }
 }
 
-/// Returns the static 15-tool MCP catalog (12 batch-capable harness tools + `Batch` + `McpBatch` + `McpScript`)
-/// with flat, strict Gemini-Web-compliant JSON schemas and explicit safety annotations.
+/// Returns the static 16-tool MCP catalog with default Agent policy flags (`enabled=true, allow_cli=false`).
+/// Live MCP and catalog callers should prefer `list_tool_definitions_for_config`.
 pub fn list_tool_definitions(trust_annotations: bool) -> Vec<Value> {
-    vec![
+    list_tool_definitions_for_config(trust_annotations, true, false)
+}
+
+/// Returns the static 16-tool MCP catalog with flat, strict Gemini-Web-compliant JSON schemas,
+/// explicit safety annotations, and live `Agent` / local-CLI policy annotations.
+pub fn list_tool_definitions_for_config(
+    trust_annotations: bool,
+    agent_enabled: bool,
+    allow_cli_backends: bool,
+) -> Vec<Value> {
+    let mut defs = vec![
         json!({
             "name": "Batch",
             "description": "Execute up to 25 local or external tool steps in ONE MCP call (conserving Gemini Web's per-turn tool-call budget). In mode='auto' (default), consecutive read-only steps (Read/Glob/Grep/RepoMap/Skill/snip) run in parallel while mutating/external steps run sequentially. Supports direct `mcp__<server>__<tool>` and `builtin__*` step names plus per-step `delay_ms`. For large (>10 step) external MCP pipelines with auto-backgrounding past 45s, use `McpBatch`.",
@@ -58,7 +70,7 @@ pub fn list_tool_definitions(trust_annotations: bool) -> Vec<Value> {
                                 "id": { "type": "string", "description": "Optional short label for this step." },
                                 "tool": {
                                     "type": "string",
-                                    "description": "Target tool name: Read, Write, Edit, Glob, Grep, Bash, Monitor, RepoMap, Skill, snip, ToolSearch, McpBatch, McpScript, Agent, or direct 'mcp__<server>__<tool>' / 'builtin__<name>' (nested Batch is forbidden)."
+                                    "description": "Target tool name: Read, Write, Edit, Glob, Grep, LSP, Bash, Monitor, RepoMap, Skill, snip, ToolSearch, McpBatch, McpScript, Agent, or direct 'mcp__<server>__<tool>' / 'builtin__<name>' (nested Batch is forbidden)."
                                 },
                                 "arguments": { "type": "object", "description": "JSON arguments object for the step's tool." },
                                 "delay_ms": { "type": "integer", "minimum": 0, "maximum": 15000, "description": "Optional pause in ms after this step completes (sequential/auto lanes)." },
@@ -130,7 +142,7 @@ pub fn list_tool_definitions(trust_annotations: bool) -> Vec<Value> {
         }),
         json!({
             "name": "McpScript",
-            "description": "Programmatic Code Mode: run a Python (>=3.10) or JavaScript (Node >=20) script locally with an auto-injected zero-dep `mcp` SDK (`mcp.call`, `mcp.batch`, `mcp.tools`, `mcp.agent`, `mcp.log`, `mcp.checkpoint`, `mcp.result`, `mcp.sleep`, `ARGS`) over an ephemeral authenticated loopback bridge. Executes UNLIMITED tool calls across ALL external downstream MCPs, core laca tools, `builtin__*`, and `Agent` subagents inside real loops (`for`/`while`), conditionals, math/image processing, and output filtering — consuming only 1 Gemini Web tool call! `mcp.call(...)` returns a smart object (`.ok`, `.text`, `.json`, `.data`, `.images[i].bytes()/.save()`, `.raw`). Auto-promotes to `Monitor` (`script-<id>`) past 45s with configurable wall timeout (default 1800s; 0=unlimited) and idle watchdog (default 300s).",
+            "description": "Programmatic Code Mode: run a Python (>=3.10) or JavaScript (Node >=20, top-level await) script locally with an auto-injected zero-dep `mcp` / `laca` SDK + `ARGS` over an ephemeral authenticated loopback bridge. Executes UNLIMITED tool calls across ALL external downstream MCPs, core laca tools, `builtin__*`, and `Agent` subagents inside loops, conditionals, and parsers for 1 Gemini Web tool call! Auto-promotes to `Monitor` (`script-<id>`) past 45s (default wall timeout 1800s / 0=unlimited, idle 300s).\n\nExact `mcp` SDK Signatures (Python & JS):\n- `mcp.call(tool, args_dict?, *, server?, timeout_ms?, raise_on_error?)` OR `mcp.call(server, tool, args_dict?)` (Python also accepts `**kwargs` tool args; JS accepts `opts` object). Returns `McpResult`: `.ok`, `.tool`, `.text`, `.json`, `.data` (parsed JSON or text), `.images[i].bytes()/.save(path)`, `.raw`, `.error`, `.elapsed_ms`.\n- `mcp.batch(calls, mode=\"parallel\"|\"sequential\", *, server?, max_concurrency=16)` -> `list[McpResult]` (items: `(tool, args)`, `(server, tool, args)`, or `{tool, arguments, server?}`).\n- `mcp.tools(query=\"list\", max_results=50)` -> `McpToolsList` (iterable + `.tools`, `.servers`, `.instructions`).\n- `mcp.agent(prompt, *, description?, subagent_type?, cwd?, max_turns?, model?, backend?, success_criteria?)` -> `McpResult`.\n- `mcp.log(*args, sep=\" \", level?, **kwargs)` (JS: `await mcp.log(...args)`): variadic like `print()`/`console.log()`, auto-JSONs dicts/lists.\n- `mcp.result(value)` / `mcp.result(**kwargs)`: set final structured return value (in JS, top-level `return value` also works).\n- `mcp.checkpoint(key, value)` / `mcp.get_checkpoint(key, default=None)` / `mcp.delete_checkpoint(key)` (both snake_case & camelCase aliases work in Python & JS).\n- `mcp.sleep(ms)` (milliseconds; Python also accepts `seconds=N`).\n- `mcp.help()`: returns full SDK quick-reference string.\n\nPython example:\n`pages = mcp.call('chrome-devtools-mcp', 'list_pages'); mcp.log('pages:', pages.text); mcp.result({'ok': pages.ok, 'data': pages.data})`",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -457,6 +469,82 @@ pub fn list_tool_definitions(trust_annotations: bool) -> Vec<Value> {
             "annotations": annotations(false, false, false, true, trust_annotations)
         }),
         json!({
+            "name": "LSP",
+            "description": "Interact with Language Server Protocol (LSP) servers for semantic code intelligence across Rust, TypeScript/JavaScript, Python, Go, C/C++, Dart, Lua, Zig, Java, or any custom server in `config.toml` `[lsp.servers]` / project `.lsp.json`. Supports 10 operations: `goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol` (optional `query`), `goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`, and `diagnostics`. Uses 1-based `line` and `character` offsets (optional for `documentSymbol`/`workspaceSymbol`/`diagnostics`). Supports native multi-op batching via `calls[]`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation": {
+                        "type": "string",
+                        "enum": [
+                            "goToDefinition",
+                            "findReferences",
+                            "hover",
+                            "documentSymbol",
+                            "workspaceSymbol",
+                            "goToImplementation",
+                            "prepareCallHierarchy",
+                            "incomingCalls",
+                            "outgoingCalls",
+                            "diagnostics"
+                        ],
+                        "description": "The LSP operation to perform (required unless `calls` is provided)."
+                    },
+                    "filePath": {
+                        "type": "string",
+                        "description": "Absolute or session-CWD-relative path to the file (required unless `calls` is provided)."
+                    },
+                    "line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Line number (1-based, as shown in editors). Required for position-based operations; defaults to 1 for documentSymbol/workspaceSymbol/diagnostics."
+                    },
+                    "character": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Character offset on the line (1-based, as shown in editors). Required for position-based operations; defaults to 1 for documentSymbol/workspaceSymbol/diagnostics."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional symbol query filter for `workspaceSymbol` (defaults to \"\" for Claude Code parity)."
+                    },
+                    "calls": {
+                        "type": "array",
+                        "maxItems": 20,
+                        "description": "Optional batch of up to 20 read-only LSP operations executed in parallel in one tool call.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "operation": {
+                                    "type": "string",
+                                    "enum": [
+                                        "goToDefinition",
+                                        "findReferences",
+                                        "hover",
+                                        "documentSymbol",
+                                        "workspaceSymbol",
+                                        "goToImplementation",
+                                        "prepareCallHierarchy",
+                                        "incomingCalls",
+                                        "outgoingCalls",
+                                        "diagnostics"
+                                    ]
+                                },
+                                "filePath": { "type": "string" },
+                                "line": { "type": "integer", "minimum": 1 },
+                                "character": { "type": "integer", "minimum": 1 },
+                                "query": { "type": "string" }
+                            },
+                            "required": ["operation", "filePath"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": annotations(true, false, true, false, trust_annotations)
+        }),
+        json!({
             "name": "Agent",
             "description": "Universal local autonomous executor: offload ANY multi-step, reactive, desktop GUI (`computer-use`), browser (`chrome-devtools-mcp`), coding, debugging, research, or continuous workflow to a local autonomous agent (`9Router`, `Ollama`, API keys, or local `agy`/`openclaude`/`claude`/`codex`/`gemini` CLI) for the cost of 1 Gemini Web tool call! Runs up to unlimited turns (`max_turns=0`) with full access to local tools, downstream MCPs, `McpScript`, `McpBatch`, and multimodal screenshot vision. Auto-backgrounds past 44s into `Monitor` so long autonomous runs keep executing locally without hitting web tool-call limits.",
             "inputSchema": {
@@ -482,10 +570,32 @@ pub fn list_tool_definitions(trust_annotations: bool) -> Vec<Value> {
             },
             "annotations": annotations(false, true, false, true, trust_annotations)
         }),
-    ]
+    ];
+    if let Some(agent_def) = defs
+        .iter_mut()
+        .find(|d| d.get("name").and_then(|v| v.as_str()) == Some("Agent"))
+        && let Some(obj) = agent_def.as_object_mut()
+    {
+        if !agent_enabled {
+            obj.insert(
+                "description".to_string(),
+                json!(
+                    "[DISABLED — `agent.enabled = false`. Calls to `action='run'` are rejected; use `McpScript`, `McpBatch`, `Batch`, `LSP`, or direct `Read`/`Edit`/`Write`/`Bash` tools instead. `status`, `stop`, and `list` remain available for in-flight jobs.]"
+                ),
+            );
+        } else if !allow_cli_backends {
+            let base = obj
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .replace("or local `agy`/`openclaude`/`claude`/`codex`/`gemini` CLI", "HTTP backends only — local CLI backends are blocked by `agent.allow_cli_backends = false`");
+            obj.insert("description".to_string(), json!(base));
+        }
+    }
+    defs
 }
 
-/// Dispatch an incoming MCP `tools/call` invocation across the 15 registered tools.
+/// Dispatch an incoming MCP `tools/call` invocation across the 16 registered tools.
 pub async fn call_tool(
     state: Arc<AppState>,
     session_id: &str,
@@ -513,6 +623,7 @@ pub async fn call_tool_at_depth(
         "Edit" => edit::execute(state, session_id, args).await,
         "Glob" => glob::execute(state, session_id, args).await,
         "Grep" => grep::execute(state, session_id, args).await,
+        "LSP" => lsp_tool::execute(state, session_id, args).await,
         "Bash" => bash::execute(state, session_id, args).await,
         "Monitor" => monitor::execute(state, session_id, args).await,
         "RepoMap" => repomap_tool::execute(state, session_id, args).await,
@@ -521,7 +632,7 @@ pub async fn call_tool_at_depth(
         "ToolSearch" => tool_search::execute(state, session_id, args).await,
         "Agent" => agent::execute_at_depth(state, session_id, args, depth).await,
         other => bail!(
-            "unknown tool '{other}'. Available tools: Batch, McpBatch, McpScript, Read, Write, Edit, Glob, Grep, Bash, Monitor, RepoMap, Skill, snip, ToolSearch, Agent"
+            "unknown tool '{other}'. Available tools: Batch, McpBatch, McpScript, Read, Write, Edit, Glob, Grep, LSP, Bash, Monitor, RepoMap, Skill, snip, ToolSearch, Agent"
         ),
     }
 }
@@ -565,6 +676,9 @@ pub struct CatalogServerInfo {
     pub downstream_servers_count: usize,
     pub downstream_tools_count: usize,
     pub trust_annotations: bool,
+    pub agent_enabled: bool,
+    pub allow_cli_backends: bool,
+    pub blocked_cli_binaries: Vec<String>,
     pub default_shell: String,
     pub default_cwd: String,
     pub instructions: String,
@@ -643,7 +757,7 @@ fn def_to_catalog_tool(def: Value, source: &str, server_name: &str, state: &str)
     }
 }
 
-/// Builds the unified Tools Explorer catalog across LACA's 15 top-level tools,
+/// Builds the unified Tools Explorer catalog across LACA's 16 top-level tools,
 /// deferred `builtin__*` utilities behind `ToolSearch`, and all configured downstream MCP servers.
 pub fn build_tools_catalog(
     state: &AppState,
@@ -652,7 +766,9 @@ pub fn build_tools_catalog(
 ) -> ToolsCatalog {
     let cfg = state.config.read().clone();
     let trust = cfg.security.trust_annotations;
-    let raw_laca_defs = list_tool_definitions(trust);
+    let agent_enabled = cfg.agent.enabled;
+    let allow_cli_backends = cfg.agent.allow_cli_backends;
+    let raw_laca_defs = list_tool_definitions_for_config(trust, agent_enabled, allow_cli_backends);
     let raw_builtin_defs = tool_search::deferred_builtin_definitions(trust);
     let all_laca_count = raw_laca_defs.len();
     let all_builtin_count = raw_builtin_defs.len();
@@ -679,7 +795,12 @@ pub fn build_tools_catalog(
     let laca_tools: Vec<CatalogTool> = if include_laca {
         raw_laca_defs
             .into_iter()
-            .map(|d| def_to_catalog_tool(d, "laca", "laca", "live"))
+            .map(|d| {
+                let is_disabled_agent = !agent_enabled
+                    && d.get("name").and_then(|v| v.as_str()) == Some("Agent");
+                let st = if is_disabled_agent { "disabled" } else { "live" };
+                def_to_catalog_tool(d, "laca", "laca", st)
+            })
             .collect()
     } else {
         Vec::new()
@@ -760,6 +881,9 @@ pub fn build_tools_catalog(
         downstream_servers_count: total_downstream_servers,
         downstream_tools_count: total_downstream_tools,
         trust_annotations: trust,
+        agent_enabled,
+        allow_cli_backends,
+        blocked_cli_binaries: cfg.agent.blocked_cli_binaries.clone(),
         default_shell: shell_info.label.to_string(),
         default_cwd: state.default_cwd.display().to_string(),
         instructions,

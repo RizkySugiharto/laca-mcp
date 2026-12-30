@@ -73,6 +73,9 @@ enum CliKind {
 /// Fast synchronous probe of locally configured/installed Agent backends so `initialize.instructions`
 /// can advertise live readiness to Gemini Web / remote clients without blocking startup.
 pub fn detect_ready_backends_summary(cfg: &crate::config::AgentConfig) -> Vec<String> {
+    if !cfg.enabled {
+        return Vec::new();
+    }
     let mut found = Vec::new();
     if let Some(ref base) = cfg.api_base_url
         && !base.trim().is_empty()
@@ -85,15 +88,17 @@ pub fn detect_ready_backends_summary(cfg: &crate::config::AgentConfig) -> Vec<St
     if std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
         found.push("OpenAI API".to_string());
     }
-    for (bin, label) in [
-        ("agy", "agy CLI"),
-        ("openclaude", "openclaude CLI"),
-        ("claude", "claude CLI"),
-        ("codex", "codex CLI"),
-        ("gemini", "gemini CLI"),
-    ] {
-        if find_in_path(bin).is_some() {
-            found.push(label.to_string());
+    if cfg.allow_cli_backends {
+        for (bin, label) in [
+            ("agy", "agy CLI"),
+            ("openclaude", "openclaude CLI"),
+            ("claude", "claude CLI"),
+            ("codex", "codex CLI"),
+            ("gemini", "gemini CLI"),
+        ] {
+            if find_in_path(bin).is_some() {
+                found.push(label.to_string());
+            }
         }
     }
     found
@@ -206,6 +211,14 @@ async fn run_subagent(
     args: AgentArgs,
     depth: usize,
 ) -> Result<String> {
+    let cfg = state.config.read().agent.clone();
+    if !cfg.enabled {
+        bail!(
+            "Agent tool is disabled (`agent.enabled = false`). Do NOT retry `Agent(action=\"run\")` or invoke local agent CLIs; \
+             solve this directly with `McpScript` (unlimited code-mode calls), `McpBatch` (declarative loops), `Batch`, `LSP`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, or `Bash`. \
+             (`status`, `stop`, and `list` remain available for already-running background agent jobs. The local owner can re-enable it from the loopback dashboard Tools tab or `laca agent enable`.)"
+        );
+    }
     let max_depth = state.config.read().script.max_nesting_depth;
     if depth >= max_depth {
         bail!(
@@ -233,7 +246,6 @@ async fn run_subagent(
         .unwrap_or_else(|| "general-purpose".to_string());
     let read_only = matches!(subagent_type.as_str(), "Explore" | "Plan" | "code-reviewer");
 
-    let cfg = state.config.read().agent.clone();
     let max_turns = match args.max_turns.unwrap_or(cfg.max_turns) {
         0 => 0,
         n => n.min(500),
@@ -458,7 +470,7 @@ async fn run_subagent(
 fn is_read_only_leaf(tool_name: &str) -> bool {
     matches!(
         tool_name,
-        "Read" | "Glob" | "Grep" | "RepoMap" | "Skill" | "snip"
+        "Read" | "Glob" | "Grep" | "LSP" | "RepoMap" | "Skill" | "snip"
     )
 }
 
@@ -481,9 +493,9 @@ async fn run_http_agent_loop(
     vision_enabled: bool,
 ) -> Result<String> {
     let max_depth = state.config.read().script.max_nesting_depth;
-    let can_nest = child_depth < max_depth;
+    let can_nest = child_depth < max_depth && state.config.read().agent.enabled;
     let allowed_tools: Vec<&str> = if read_only {
-        vec!["Read", "Glob", "Grep", "RepoMap", "Skill", "snip"]
+        vec!["Read", "Glob", "Grep", "LSP", "RepoMap", "Skill", "snip"]
     } else if can_nest {
         vec![
             "Read",
@@ -491,6 +503,7 @@ async fn run_http_agent_loop(
             "Edit",
             "Glob",
             "Grep",
+            "LSP",
             "Bash",
             "Monitor",
             "RepoMap",
@@ -509,6 +522,7 @@ async fn run_http_agent_loop(
             "Edit",
             "Glob",
             "Grep",
+            "LSP",
             "Bash",
             "Monitor",
             "RepoMap",
@@ -883,6 +897,7 @@ async fn dispatch_subagent_tool(
         "Edit" => tools::edit::execute(state, child_session, parsed_args).await,
         "Glob" => tools::glob::execute(state, child_session, parsed_args).await,
         "Grep" => tools::grep::execute(state, child_session, parsed_args).await,
+        "LSP" => tools::lsp_tool::execute(state, child_session, parsed_args).await,
         "Bash" => tools::bash::execute(state, child_session, parsed_args).await,
         "Monitor" => tools::monitor::execute(state, child_session, parsed_args).await,
         "RepoMap" => tools::repomap_tool::execute(state, child_session, parsed_args).await,
@@ -1196,6 +1211,13 @@ async fn resolve_backend(
         ("gemini", "gemini", CliKind::Gemini),
     ] {
         if pref == name {
+            if !cfg.allow_cli_backends {
+                bail!(
+                    "local CLI subagent backend '{name}' is disabled (`agent.allow_cli_backends = false`). \
+                     Use an HTTP backend (9Router, Ollama, `agent.api_base_url`, GEMINI_API_KEY, OPENAI_API_KEY), \
+                     or run `McpScript`/`McpBatch`/`Batch` directly. The local owner can opt in via the loopback dashboard Tools tab or `laca agent allow-cli`."
+                );
+            }
             let p = find_in_path(bin)
                 .with_context(|| format!("`{bin}` CLI not found on PATH"))?;
             return Ok(ResolvedBackend::Cli {
@@ -1273,26 +1295,34 @@ async fn resolve_backend(
                 label: "OpenAI API".into(),
             });
         }
-        for (bin, kind) in [
-            ("agy", CliKind::Agy),
-            ("openclaude", CliKind::OpenClaude),
-            ("claude", CliKind::Claude),
-            ("codex", CliKind::Codex),
-            ("gemini", CliKind::Gemini),
-        ] {
-            if let Some(p) = find_in_path(bin) {
-                return Ok(ResolvedBackend::Cli {
-                    program: p.to_string_lossy().into_owned(),
-                    kind,
-                    model: model_override.map(|s| s.to_string()),
-                });
+        if cfg.allow_cli_backends {
+            for (bin, kind) in [
+                ("agy", CliKind::Agy),
+                ("openclaude", CliKind::OpenClaude),
+                ("claude", CliKind::Claude),
+                ("codex", CliKind::Codex),
+                ("gemini", CliKind::Gemini),
+            ] {
+                if let Some(p) = find_in_path(bin) {
+                    return Ok(ResolvedBackend::Cli {
+                        program: p.to_string_lossy().into_owned(),
+                        kind,
+                        model: model_override.map(|s| s.to_string()),
+                    });
+                }
             }
         }
     }
 
-    bail!(
-        "no Agent subagent backend available. Start 9Router (localhost:20128) or Ollama, set `agent.api_base_url` + `agent.api_key` in config.toml, export GEMINI_API_KEY / OPENAI_API_KEY, or install `agy` / `openclaude` / `claude` / `codex` / `gemini` CLI."
-    )
+    if cfg.allow_cli_backends {
+        bail!(
+            "no Agent subagent backend available. Start 9Router (localhost:20128) or Ollama, set `agent.api_base_url` + `agent.api_key` in config.toml, export GEMINI_API_KEY / OPENAI_API_KEY, or install `agy` / `openclaude` / `claude` / `codex` / `gemini` CLI."
+        )
+    } else {
+        bail!(
+            "no HTTP Agent subagent backend available (local CLI backends are disabled: `agent.allow_cli_backends = false`). Start 9Router (localhost:20128) or Ollama, set `agent.api_base_url` + `agent.api_key` in config.toml, export GEMINI_API_KEY / OPENAI_API_KEY, or use `McpScript`/`McpBatch`/`Batch` directly."
+        )
+    }
 }
 
 async fn probe_models_endpoint(base_url: &str, api_key: Option<&str>) -> Option<String> {
@@ -1424,5 +1454,31 @@ mod tests {
         strip_vision_messages(&mut msgs);
         assert!(!has_vision_messages(&msgs));
         assert_eq!(msgs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_backend_and_summary_respect_enabled_and_allow_cli_flags() {
+        let mut cfg = crate::config::AgentConfig::default();
+        assert!(cfg.enabled);
+        assert!(!cfg.allow_cli_backends);
+
+        // Explicit CLI backend rejected when allow_cli_backends = false
+        let err = resolve_backend(&cfg, "agy", None).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("allow_cli_backends = false"),
+            "unexpected err: {err:#}"
+        );
+
+        // Summary must not advertise local CLI binaries when allow_cli_backends = false
+        let summary = detect_ready_backends_summary(&cfg);
+        assert!(
+            !summary.iter().any(|s| s.ends_with(" CLI")),
+            "summary leaked CLI backend: {summary:?}"
+        );
+
+        // Summary returns empty when enabled = false even if api_base_url is set
+        cfg.enabled = false;
+        cfg.api_base_url = Some("http://127.0.0.1:9999/v1".to_string());
+        assert!(detect_ready_backends_summary(&cfg).is_empty());
     }
 }

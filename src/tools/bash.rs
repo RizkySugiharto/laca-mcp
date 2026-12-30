@@ -330,7 +330,14 @@ async fn run_single_command(
     }
 
     // Security check
-    state.guard.read().check_shell_command(cmd_str)?;
+    {
+        let agent_cfg = state.config.read().agent.clone();
+        let guard = state.guard.read();
+        guard.check_shell_command(cmd_str)?;
+        if !agent_cfg.allow_cli_backends {
+            guard.check_agent_cli_command(cmd_str, &agent_cfg.blocked_cli_binaries)?;
+        }
+    }
 
     // Blocking sleep guard (matching OpenClaude BashTool)
     if !run_in_background && is_blocking_sleep(cmd_str) {

@@ -43,7 +43,14 @@ pub async fn execute(state: Arc<AppState>, session_id: &str, raw_args: Value) ->
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .context("Monitor action='start' requires 'command'")?;
-            state.guard.read().check_shell_command(cmd)?;
+            {
+                let agent_cfg = state.config.read().agent.clone();
+                let guard = state.guard.read();
+                guard.check_shell_command(cmd)?;
+                if !agent_cfg.allow_cli_backends {
+                    guard.check_agent_cli_command(cmd, &agent_cfg.blocked_cli_binaries)?;
+                }
+            }
             let base_cwd = state.session_cwd(session_id);
             let cwd = match args.cwd.as_deref() {
                 Some(p) if !p.trim().is_empty() => {

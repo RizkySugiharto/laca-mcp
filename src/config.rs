@@ -15,6 +15,8 @@ pub struct AppConfig {
     pub shell: ShellConfig,
     pub script: ScriptConfig,
     pub downstream_mcp: DownstreamMcpConfig,
+    pub lsp: LspConfig,
+    pub web_search: WebSearchConfig,
     pub update: UpdateConfig,
 }
 
@@ -115,7 +117,18 @@ pub struct SkillsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
-    /// "auto" (prefers 9router -> api_base_url -> ollama -> agy/openclaude CLI), "http", "9router", "agy", "openclaude"
+    /// Enable the top-level `Agent` tool for `action="run"` across direct, Batch, McpBatch, and McpScript calls.
+    /// When false, `status`, `stop`, and `list` remain usable for in-flight background jobs.
+    pub enabled: bool,
+    /// Allow invoking local agent CLI binaries (`agy`, `openclaude`, `claude`, `codex`, `gemini`,
+    /// plus `blocked_cli_binaries`) in `Agent` backend resolution/fallback and shell commands
+    /// (`Bash`, `Monitor`, `Edit.verify_command`). Default false so remote web agents cannot bypass
+    /// LACA by shelling out to a local agent CLI.
+    pub allow_cli_backends: bool,
+    /// Extra CLI binary base names blocked when `allow_cli_backends = false` (in addition to the
+    /// built-in list: `agy`, `openclaude`, `claude`, `codex`, `gemini`).
+    pub blocked_cli_binaries: Vec<String>,
+    /// "auto" (prefers 9router -> api_base_url -> ollama -> agy/openclaude CLI when allowed), "http", "9router", "agy", "openclaude"
     pub default_backend: String,
     /// Base URL for OpenAI-compatible HTTP API (auto-probes http://127.0.0.1:20128/v1 for 9Router when unset)
     pub api_base_url: Option<String>,
@@ -219,6 +232,109 @@ pub struct DownstreamServerSpec {
     pub prewarm: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspConfig {
+    /// Enable the top-level LSP code intelligence tool (default true)
+    pub enabled: bool,
+    /// Auto-detect installed language servers on PATH (rust-analyzer, typescript-language-server, vtsls, pyright, gopls, clangd, dart, lua-language-server, zls)
+    pub auto_detect: bool,
+    /// Also read Claude-Code-compatible project `.lsp.json` overrides when present in workspace root
+    pub load_project_lsp_json: bool,
+    /// Startup / initialize handshake timeout per server in ms (default 30000)
+    pub startup_timeout_ms: u64,
+    /// Per-operation LSP request timeout in ms (default 30000, clamped <= 45000 to stay under 60s web limits)
+    pub request_timeout_ms: u64,
+    /// Automatically shut down idle LSP servers after this many seconds (default 600 = 10m; 0 = never)
+    pub idle_timeout_secs: u64,
+    /// Maximum automatic crash-recovery restarts per (server, workspaceRoot) instance (default 3)
+    pub max_restarts: u32,
+    /// Explicit or override language server configurations keyed by logical server name
+    pub servers: HashMap<String, LspServerConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LspServerConfig {
+    /// Executable name or path (e.g. "rust-analyzer", "gopls", "typescript-language-server")
+    pub command: String,
+    /// CLI arguments passed to the language server (e.g. ["--stdio"])
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// File extension -> LSP languageId map (e.g. { ".rs": "rust", ".ts": "typescript" })
+    #[serde(default, alias = "extensionToLanguage")]
+    pub extension_to_language: HashMap<String, String>,
+    /// Optional environment variables merged over the inherited process env
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    /// Optional LSP `initialize.initializationOptions` JSON payload
+    #[serde(default, alias = "initializationOptions")]
+    pub initialization_options: Option<serde_json::Value>,
+    /// Optional LSP `workspace/didChangeConfiguration` settings JSON payload
+    #[serde(default)]
+    pub settings: Option<serde_json::Value>,
+    /// Optional fixed workspace folder override
+    #[serde(default, alias = "workspaceFolder")]
+    pub workspace_folder: Option<String>,
+    /// Optional per-server startup timeout override in ms
+    #[serde(default, alias = "startupTimeout")]
+    pub startup_timeout: Option<u64>,
+    /// Optional per-server crash recovery restart cap
+    #[serde(default, alias = "maxRestarts")]
+    pub max_restarts: Option<u32>,
+    /// Disable a built-in or configured server by name
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebSearchConfig {
+    /// Search provider: "auto" (uses configured API provider if set, else keyless DuckDuckGo),
+    /// "duckduckgo", "searxng", "brave", "tavily", or "serper"
+    pub provider: String,
+    /// Optional API key or `$ENV_VAR` indirection for Brave / Tavily / Serper
+    pub api_key: Option<String>,
+    /// Optional self-hosted SearXNG base URL (e.g. "http://127.0.0.1:8080")
+    pub searxng_url: Option<String>,
+    /// Fall back to local Chrome / CDP when keyless HTTP search is rate-limited/blocked (stops cleanly on CAPTCHA)
+    pub chrome_fallback: bool,
+    /// Optional explicit Chrome DevTools Protocol HTTP endpoint (e.g. "http://127.0.0.1:9222")
+    pub cdp_url: Option<String>,
+    /// Request timeout in seconds (default 20, clamped <= 30)
+    pub timeout_secs: u64,
+    /// Default max results returned per search (default 8, max 20)
+    pub max_results: usize,
+}
+
+impl Default for LspConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_detect: true,
+            load_project_lsp_json: true,
+            startup_timeout_ms: 30_000,
+            request_timeout_ms: 30_000,
+            idle_timeout_secs: 600,
+            max_restarts: 3,
+            servers: HashMap::new(),
+        }
+    }
+}
+
+impl Default for WebSearchConfig {
+    fn default() -> Self {
+        Self {
+            provider: "auto".to_string(),
+            api_key: None,
+            searxng_url: None,
+            chrome_fallback: true,
+            cdp_url: None,
+            timeout_secs: 20,
+            max_results: 8,
+        }
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -231,6 +347,8 @@ impl Default for AppConfig {
             shell: ShellConfig::default(),
             script: ScriptConfig::default(),
             downstream_mcp: DownstreamMcpConfig::default(),
+            lsp: LspConfig::default(),
+            web_search: WebSearchConfig::default(),
             update: UpdateConfig::default(),
         }
     }
@@ -291,6 +409,9 @@ impl Default for SkillsConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
+            allow_cli_backends: false,
+            blocked_cli_binaries: Vec::new(),
             default_backend: "auto".to_string(),
             api_base_url: None,
             api_key: None,

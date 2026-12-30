@@ -75,6 +75,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/local/update/apply", post(ui::api_update_apply))
         .route("/api/local/update/status", get(ui::api_update_status))
         .route("/api/local/events/{id}", get(ui::api_local_event_detail))
+        .route("/api/local/tasks/{task_id}/detail", get(ui::api_local_task_detail))
         .route("/api/local/logs", get(ui::api_local_logs))
         .route("/api/local/refresh-skills", post(ui::api_refresh_skills))
         .route(
@@ -88,6 +89,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/local/rotate-pin", post(ui::api_rotate_pin))
         .route("/api/local/oauth/revoke-client", post(ui::api_revoke_client))
         .route("/api/local/revoke-all", post(ui::api_revoke_all))
+        .route("/api/local/agent-policy", post(ui::api_agent_policy))
         .route("/api/local/scopes", post(ui::api_manage_scopes))
         .route("/api/local/fs/roots", get(ui::api_fs_roots))
         .route("/api/local/fs/pick", post(ui::api_fs_pick))

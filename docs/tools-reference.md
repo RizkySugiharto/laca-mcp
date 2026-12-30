@@ -1,6 +1,6 @@
-# 15-Tool Hybrid Batch & Code Mode Harness Reference
+# 16-Tool Hybrid Batch, LSP & Code Mode Harness Reference
 
-`laca` exposes a fixed, flat catalog of **15 top-level MCP tools**: the 12 core batch-capable harness tools plus **`Batch`** (local/mixed pipelines), **`McpBatch`** (declarative looping pipelines), and **`McpScript`** (programmatic Python/JavaScript Code Mode for unlimited tool calls), designed to stay well within Gemini Web's per-turn tool-call ceiling and 60s timeout (`additionalProperties: false`, zero polymorphic unions).
+`laca` exposes a fixed, flat catalog of **16 top-level MCP tools**: the 12 core batch-capable harness tools plus **`LSP`** (semantic code intelligence), **`Batch`** (local/mixed pipelines), **`McpBatch`** (declarative looping pipelines), and **`McpScript`** (programmatic Python/JavaScript Code Mode for unlimited tool calls), designed to stay well within Gemini Web's per-turn tool-call ceiling and 60s timeout (`additionalProperties: false`, zero polymorphic unions).
 
 All file and directory tools operate across **any local directory** subject to `PathGuard` (blocking only `oauth_state.json`, OS device files, and catastrophic shell commands). Authenticated HTTP sessions scope `cwd`, `read_files`, and `undo_stack` to the OAuth `client_id` and persist `cwd` + `read_files` to `<data_dir>/sessions_state.json`.
 
@@ -18,6 +18,7 @@ All file and directory tools operate across **any local directory** subject to `
 | **`Edit`** | `destructive` | Single or batch `edits[]` (up to 30 hunks/files) + optional inline `verify_command` | Surgical string replace (+ curly-quote fallback) + atomic multi-file edit & verify |
 | **`Glob`** | `readOnly` | Single `pattern` or batch `patterns[]` (up to 12); artifact-skipping; 12s deadline | Fast gitignore-aware, mtime-sorted file finder |
 | **`Grep`** | `readOnly` | Single `pattern` or batch `queries[]` (up to 12 concurrent); parallel walk; 15s deadline | In-process parallel ripgrep skipping build artifacts, lockfiles & minified bundles |
+| **`LSP`** | `readOnly` | Single op or batch `calls[]` (up to 20 parallel); <=30s/op, <=45s batch; PATH auto-detection + `[lsp.servers]` / `.lsp.json` | Claude-Code-compatible semantic code intelligence (10 ops: `goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol`, `goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`, `diagnostics`) |
 | **`Bash`** | `destructive`, `openWorld` | Single `command` or batch `commands[]` (up to 12, `parallel`); 45s default (max 48s) | Auto-OS shell with persistent `cd`/`cwd` and RTK spillover |
 | **`Monitor`** | `destructive`, `openWorld` | Coalesced `wait_for_exit=true` default (30s default, max 45s); 16 KB cap | Start, wait-for-exit/poll, list, or stop background tasks in 1 call |
 | **`RepoMap`** | `readOnly` | 1024–12000 tokens; 8 AST langs + config/manifest indexing + `include_snippets` | Adaptive Code-RAG map (`ExactSymbol` / `Config-Deploy` / `HybridNL`) with context windows |
@@ -83,15 +84,29 @@ Every `mcp.call(...)` returns a smart `McpResult` object (`.ok`, `.text`, `.json
 | `idle_timeout_secs` | `integer` | No | `300` (`>= 0`) | Kill stalled script after N seconds of zero stdout/stderr/bridge activity (`0` disables) |
 | `max_calls` | `integer` | No | `0` (`>= 0`) | Optional soft cap on total bridged tool calls (`0` = unlimited) |
 
-**Auto-injected SDK methods (`mcp` / `laca`)**:
-- `mcp.call(tool, args)` or `mcp.call(server, tool, args)` -> smart `McpResult`
-- `mcp.batch(calls, mode="parallel"|"sequential")` -> list of `McpResult` (up to 100 per call, repeatable in a loop)
-- `mcp.tools(query="list", max_results=50)` -> discover downstream servers, instructions, and tool schemas
-- `mcp.agent(prompt, ...)` -> invoke a local `Agent` subagent inside a loop (bounded by `[script] max_nesting_depth`)
-- `mcp.log(message)` -> stream live progress to `Monitor` and reset the idle watchdog
-- `mcp.checkpoint(key, value)` / `mcp.get_checkpoint(key)` -> persist/read working-memory checkpoints via `snip`
-- `mcp.result(value)` -> attach explicit structured return data (inline JS also captures top-level `return`)
-- `mcp.sleep(ms)` -> pause between iterations
+**Auto-injected SDK Reference (`mcp` / `laca`, Python & JavaScript)**:
+
+| Method | Python Signature | JavaScript Signature (top-level `await`) | Behavior / Return |
+| :--- | :--- | :--- | :--- |
+| `call` | `mcp.call(tool, args_dict=None, *, server=None, timeout_ms=None, raise_on_error=False, **kw)` or `mcp.call(server, tool, args_dict=None, ...)` | `await mcp.call(tool, argsObj?, opts?)` or `await mcp.call(server, tool, argsObj?, opts?)` | Invokes any core tool, `builtin__*`, or downstream `mcp__<server>__<tool>` -> `McpResult` |
+| `batch` | `mcp.batch(calls, mode="parallel", *, server=None, max_concurrency=16)` | `await mcp.batch(calls, { mode?, server?, maxConcurrency? })` | Runs up to 100 calls (`(tool, args)`, `(server, tool, args)`, or `{tool, arguments, server?}`) -> `list[McpResult]` |
+| `tools` | `mcp.tools(query="list", max_results=50)` | `await mcp.tools(query="list", maxResults=50)` | Returns iterable `McpToolsList` with `.tools`, `.servers`, `.instructions` |
+| `agent` | `mcp.agent(prompt, *, description?, subagent_type="general-purpose", cwd?, max_turns?, model?, backend?, success_criteria?, raise_on_error=False)` | `await mcp.agent(prompt, opts?)` | Delegates reactive/multi-step subtask to local `Agent` (bounded by `[script] max_nesting_depth`) |
+| `log` | `mcp.log(*args, sep=" ", level=None, **kwargs)` | `await mcp.log(...args)` | Variadic like `print()`/`console.log()`; auto-JSONs dicts/lists/`McpResult`, streams to `Monitor`, resets idle watchdog |
+| `result` | `mcp.result(*args, **kwargs)` | `await mcp.result(...args)` (or top-level `return value`) | Records final structured return payload (auto-unwraps `McpResult`) |
+| `checkpoint` | `mcp.checkpoint(key, value)` (omitting `value` reads it) / `mcp.get_checkpoint(key, default=None)` / `mcp.delete_checkpoint(key)` | `await mcp.checkpoint(key, value?)` / `await mcp.getCheckpoint(key, fallback?)` / `await mcp.deleteCheckpoint(key)` | Persists/reads/deletes `snip` working-memory notes (both snake_case & camelCase aliases work in Python & JS) |
+| `sleep` | `mcp.sleep(ms=0, *, seconds=None)` | `await mcp.sleep(ms)` | Pauses between iterations (`ms` is milliseconds) |
+| `help` | `mcp.help()` | `mcp.help()` | Returns full in-runtime SDK signature reference |
+
+`McpResult` attributes: `.ok`, `.tool`, `.text`, `.json`, `.data` (parsed JSON or text), `.images[i].bytes()` / `.save(path)`, `.raw`, `.error`, `.elapsed_ms` (`.elapsedMs` in JS). On `TypeError` involving `LacaClient`, the Python runner automatically appends the SDK signature reference to `stderr`.
+
+```python
+# Python example
+pages = mcp.call("chrome-devtools-mcp", "list_pages")
+mcp.log("Loaded pages:", len(pages.text), level="info")
+mcp.checkpoint("last_url", "https://example.com")
+mcp.result(ok=pages.ok, preview=pages.text[:400])
+```
 
 ---
 
@@ -232,8 +247,8 @@ Inspects spilled tool outputs saved under `<persisted-output snip_id="...">` and
 ---
 
 ### 11. `ToolSearch`
-Keeps the top-level schema frozen at 14 tools while giving Gemini Web resilient discovery and execution for:
-1. **Deferred built-ins**: `builtin__git_status`, `builtin__git_diff`, `builtin__file_undo`, `builtin__web_fetch`.
+Keeps the top-level schema frozen at 16 tools while giving Gemini Web resilient discovery and execution for:
+1. **Deferred built-ins**: `builtin__git_status`, `builtin__git_diff`, `builtin__file_undo`, `builtin__web_fetch`, `builtin__web_search`.
 2. **Downstream local MCP servers** (auto-imported from `~/.gemini/config/mcp_config.json`, `~/.claude.json`, `~/.openclaude/settings.json`, and `config.toml`) via `mcp__<server>__<tool>`. Tools and each server's `initialize` `instructions` are persisted to `<data_dir>/downstream_tools_cache.json`, pre-warmed asynchronously on startup, accelerated via cached-`npx` direct Node launch, multiplexed over stdio/HTTP with `notifications/progress` timeout-resetting (`180s` inactivity / `300s` total), and automatically promoted to `Monitor` (`mcp-<id>`) if an HTTP/Gemini Web call exceeds `45s`. Querying an exact server name returns up to 50 tools with 800-char schemas plus the server's cached `instructions`.
 3. **Matching local skills** for the current session CWD.
 
@@ -257,16 +272,20 @@ Keeps the top-level schema frozen at 14 tools while giving Gemini Web resilient 
 - `builtin__git_status` — `{ "cwd"?: string }`
 - `builtin__git_diff` — `{ "cwd"?: string, "staged"?: bool, "path"?: string, "stat_only"?: bool }`
 - `builtin__file_undo` — `{}` (reverts the most recent `Edit` or `Write` in the session)
-- `builtin__web_fetch` — `{ "url": "https://...", "max_chars"?: integer }` (20s timeout, max 20 KB inline)
+- `builtin__web_fetch` — `{ "url": "https://...", "max_chars"?: integer }` (30s timeout, max 20 KB inline)
+- `builtin__web_search` — `{ "query": string, "max_results"?: 1..20, "allowed_domains"?: string[], "blocked_domains"?: string[], "time_range"?: "day"|"week"|"month"|"year" }` (keyless DuckDuckGo HTML/Lite primary + optional local Chrome fallback + configurable `[web_search]` SearXNG/Brave/Tavily/Serper providers)
 
 ---
 
 ### 12. `Agent`
-Runs a local autonomous subagent in Rust (or delegates to local `agy` / `openclaude` CLI), with optional git worktree isolation (`.worktrees/laca-agent-<id8>`).
+Runs a local autonomous subagent in Rust (or delegates to local `agy` / `openclaude` / `claude` / `codex` / `gemini` CLI **only** when `agent.allow_cli_backends = true`), with optional git worktree isolation (`.worktrees/laca-agent-<id8>`).
 
-- **Read-only profiles** (`Explore`, `Plan`, `code-reviewer`): Permitted tools restricted to `Read`, `Glob`, `Grep`, `RepoMap`, `Skill`, `snip` (and uses `agent.fast_model` when configured).
-- **Mutating profile** (`general-purpose`): Adds `Write`, `Edit`, `Bash`, `Monitor`, `ToolSearch`, `McpBatch`, and `Batch` (no recursive `Agent` spawning), allowing Gemini Web to offload iterative observe -> act -> verify external MCP loops in 1 call.
-- **Backend auto-resolution order** (`backend="auto"`): `agent.api_base_url` -> local 9Router (`127.0.0.1:20128/v1`) -> Ollama (`127.0.0.1:11434/v1`) -> `GEMINI_API_KEY` -> `OPENAI_API_KEY` -> `agy` CLI -> `openclaude` CLI.
+- **Enable/disable & CLI blocker**: Controlled live via the loopback dashboard (`Tools` tab policy strip, `Agent` row button, or `LACA (This Server)` card), `laca agent status|enable|disable|allow-cli|block-cli`, or `[agent]` in `config.toml`:
+  - `enabled` (default `true`): When `false`, `action="run"` is rejected across direct, `Batch`, `McpBatch`, and `McpScript` calls (steering web agents to `McpScript`/`McpBatch`/`Batch`/`LSP`/direct tools), while `status`, `stop`, and `list` keep working for in-flight jobs.
+  - `allow_cli_backends` (default `false`): Blocks local agent CLIs (`agy`, `openclaude`, `claude`, `codex`, `gemini`, plus `blocked_cli_binaries`) in both `Agent` backend resolution/auto-fallback and command-position shell checks (`Bash`, `Monitor`, `Edit.verify_command`).
+- **Read-only profiles** (`Explore`, `Plan`, `code-reviewer`): Permitted tools restricted to `Read`, `Glob`, `Grep`, `LSP`, `RepoMap`, `Skill`, `snip` (and uses `agent.fast_model` when configured).
+- **Mutating profile** (`general-purpose`): Adds `Write`, `Edit`, `Bash`, `Monitor`, `ToolSearch`, `McpBatch`, `McpScript`, and `Batch`, plus nested `Agent` when `agent.enabled = true` and nesting depth permits.
+- **Backend auto-resolution order** (`backend="auto"`): `agent.api_base_url` -> local 9Router (`127.0.0.1:20128/v1`) -> Ollama (`127.0.0.1:11434/v1`) -> `GEMINI_API_KEY` -> `OPENAI_API_KEY` -> *(only if `allow_cli_backends = true`)* `agy` -> `openclaude` -> `claude` -> `codex` -> `gemini` CLI.
 
 | Parameter | Type | Required | Default / Range | Description |
 | :--- | :--- | :---: | :--- | :--- |

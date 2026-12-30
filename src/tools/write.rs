@@ -41,7 +41,7 @@ pub async fn execute(state: Arc<AppState>, session_id: &str, raw_args: Value) ->
         let mut err_count = 0usize;
 
         for item in &args.files {
-            match write_single_file(&state, session_id, &item.file_path, &item.content) {
+            match write_single_file(&state, session_id, &item.file_path, &item.content).await {
                 Ok(msg) => {
                     ok_count += 1;
                     results.push(format!("- OK: {msg}"));
@@ -71,10 +71,10 @@ pub async fn execute(state: Arc<AppState>, session_id: &str, raw_args: Value) ->
         .as_deref()
         .context("Write requires 'content' when 'file_path' is used")?;
 
-    write_single_file(&state, session_id, file_path, content)
+    write_single_file(&state, session_id, file_path, content).await
 }
 
-fn write_single_file(
+async fn write_single_file(
     state: &AppState,
     session_id: &str,
     raw_file_path: &str,
@@ -136,6 +136,7 @@ fn write_single_file(
     let tmp_path = path.with_file_name(tmp_name);
     std::fs::write(&tmp_path, content.as_bytes())?;
     std::fs::rename(&tmp_path, &path)?;
+    state.lsp.notify_file_saved(&path, content).await;
 
     let lines = content.lines().count();
     let sha256 = hex::encode(Sha256::digest(content.as_bytes()));

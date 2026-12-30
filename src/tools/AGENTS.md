@@ -1,10 +1,10 @@
 # `src/tools/` Agent Guide
 
-Scoped rules for modifying the **15-tool hybrid batch & Code Mode harness**. Read root [AGENTS.md](../../AGENTS.md) and [docs/tools-reference.md](../../docs/tools-reference.md) first.
+Scoped rules for modifying the **16-tool hybrid batch, LSP & Code Mode harness**. Read root [AGENTS.md](../../AGENTS.md) and [docs/tools-reference.md](../../docs/tools-reference.md) first.
 
 ## Rules
 
-1. **Frozen 15-tool catalog**: Do not add or remove top-level tools without an ADR updating `ADR-0004`/`ADR-0010`/`ADR-0015`/`ADR-0016` and `CONTEXT.md`. Put new utility operations behind `ToolSearch` (`builtin__*` in `tool_search.rs`).
+1. **Frozen 16-tool catalog**: Do not add or remove top-level tools without an ADR updating `ADR-0004`/`ADR-0010`/`ADR-0015`/`ADR-0016`/`ADR-0019` and `CONTEXT.md`. Put new utility operations behind `ToolSearch` (`builtin__*` in `tool_search.rs`, including `builtin__web_search`).
 2. **Strict Gemini-Web-safe schemas**: Every tool `inputSchema` must stay flat with `additionalProperties: false` and no polymorphic `oneOf`/`anyOf`/`allOf` unions. Respect `trust_annotations` via the shared `annotations(...)` helper in `src/tools/mod.rs`.
 3. **Sub-60s timeout budget**:
    - `Batch`: max `48000ms` (default `45000ms`), max `25` steps (supports direct `mcp__*` / `builtin__*` / `McpBatch` / `McpScript` and per-step `delay_ms <= 15s`), forbid nested `Batch`.

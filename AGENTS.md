@@ -31,7 +31,7 @@ Every change must preserve these invariants (canonical list in [CONTEXT.md](CONT
 2. **Strict loopback isolation**: `/` and `/api/local/*` must call `is_strict_local_request` (`src/security.rs`). Reject non-loopback peers, non-localhost `Host` headers, or any proxy forwarding header (`x-forwarded-*`, `forwarded`, `cf-*`, `tailscale-user-login`, `x-real-ip`) with `403 Forbidden`.
 3. **Self-secret isolation**: `PathGuard` unconditionally blocks reading or writing `<data_dir>/oauth_state.json` and any `oauth_state.json*` temp sibling inside `<data_dir>`, even though `laca` allows access to any directory on the host.
 4. **Sub-60s tool responsiveness**: Gemini Web enforces a ~60s client timeout. Keep `Batch <= 48s`, `McpBatch` foreground wait `<= 48s` (default `45s`, auto-promoting pipelines & loops to a `600s` `Monitor` `mcp-<id>` task), `McpScript` foreground wait `<= 48s` (default `45s`, auto-promoting long-running scripts to a `Monitor` `script-<id>` task with configurable wall timeout default `1800s` / `0` unlimited and idle watchdog `300s`), `Bash` foreground wait `<= 48s` (default `45s`), `Monitor` coalesced wait `<= 45s` (default `30s`), `Grep` deadline `15s`, `Agent` sync wait `<= 45s` (default `44s`), and downstream `ToolSearch` HTTP foreground wait `<= 48s` (default `45s`). Auto-background into a `task_id` / `agent_id` / `mcp-*` / `script-*` handle instead of timing out.
-5. **Static 15-tool surface**: `tools/list` always returns the exact 15 flat, `additionalProperties: false` definitions (`Batch`, `McpBatch`, `McpScript`, `Agent`, `Bash`, `Edit`, `Glob`, `Grep`, `Monitor`, `Read`, `RepoMap`, `Skill`, `snip`, `ToolSearch`, `Write`) with `capabilities.tools.listChanged = false`. Add extra utilities behind `ToolSearch` (`builtin__*`).
+5. **Static 16-tool surface**: `tools/list` always returns the exact 16 flat, `additionalProperties: false` definitions (`Batch`, `McpBatch`, `McpScript`, `Agent`, `Bash`, `Edit`, `Glob`, `Grep`, `LSP`, `Monitor`, `Read`, `RepoMap`, `Skill`, `snip`, `ToolSearch`, `Write`) with `capabilities.tools.listChanged = false`. Add extra utilities behind `ToolSearch` (`builtin__*`, including `builtin__web_search`).
 6. **OAuth wire compatibility**: All `/.well-known/*` OAuth endpoints return HTTP `200`, `GET /mcp` returns `405 Method Not Allowed`, and `grant_type=refresh_token` returns the same non-rotating `refresh_token`.
 7. **Clean stdio stdout**: `tracing` writes exclusively to `stderr` so `laca stdio` never corrupts JSON-RPC frames on `stdout`.
 8. **Bounded nesting depth**: `McpScript` and `Agent` share a configurable `[script] max_nesting_depth` ceiling (default `2`) enforced by depth-aware tool dispatch (`call_tool_at_depth` / `call_tool_boxed`), allowing `McpScript <-> Agent` autonomous loops while preventing runaway recursion.
@@ -43,15 +43,16 @@ Every change must preserve these invariants (canonical list in [CONTEXT.md](CONT
 
 | Path | Responsibility | Scoped Guide |
 | :--- | :--- | :--- |
-| `src/main.rs`, `src/config.rs`, `src/autostart.rs`, `src/update.rs`, `src/uninstall.rs` | CLI parsing, 5-step arrow-key `laca setup` (including Node >= 20 & Python >= 3.10 check/install), `laca recommend`, TOML config, OS autostart, `laca update` self-updater, `laca uninstall` | Root `AGENTS.md` |
+| `src/main.rs`, `src/config.rs`, `src/autostart.rs`, `src/update.rs`, `src/uninstall.rs` | CLI parsing, 5-step arrow-key `laca setup` (including Node >= 20 & Python >= 3.10 check/install), `laca recommend`, `laca agent`, TOML config, OS autostart, `laca update` self-updater, `laca uninstall` | Root `AGENTS.md` |
 | `src/recommendations/` | Plug-and-play `RecommendedMcp` catalog (`computer-use` etc.), OS/session prerequisite probe (`NodeRuntime`, `PythonRuntime`, `SystemBinary`), confirmed package-manager auto-installer, npm `_npx` pre-cacher | [src/recommendations/AGENTS.md](src/recommendations/AGENTS.md) |
 | `src/mcp/` | Streamable HTTP, stdio loop, instructions builder, `DownstreamMcpHub` | [docs/protocols-oauth-mcp.md](docs/protocols-oauth-mcp.md) |
 | `src/oauth.rs` | OAuth 2.1 + PKCE (`S256`) + RFC 7591 DCR + PIN consent + persistence | [docs/protocols-oauth-mcp.md](docs/protocols-oauth-mcp.md) |
 | `src/tunnel/` | Tailscale Funnel state machine + sleep/wake watchdog + Cloudflared HTTP/2 | [docs/tunneling.md](docs/tunneling.md) |
 | `src/security.rs`, `src/state.rs`, `src/compress.rs` | `PathGuard`, `is_strict_local_request`, `AppState`, `BackgroundTaskManager`, RTK spillover | [docs/security-model.md](docs/security-model.md) |
 | `src/rag/`, `src/skills.rs` | 8-language Tree-sitter RepoMap, PageRank, BM25/dense RRF, two-tier `SKILL.md` | [docs/rag-repomap-skills.md](docs/rag-repomap-skills.md) |
-| `src/tools/` | 15-tool hybrid batch & Code Mode harness (`Batch`, `McpBatch`, `McpScript`, etc.) definitions, annotations, handlers | [src/tools/AGENTS.md](src/tools/AGENTS.md) |
-| `src/ui/mod.rs` | Inline single-binary HTML/CSS/JS control plane & OAuth consent UI | [src/ui/AGENTS.md](src/ui/AGENTS.md) |
+| `src/lsp/` | Multi-language stdio LSP client manager, PATH auto-detection, `.lsp.json` / `[lsp.servers]` config, Claude-Code-compatible formatters | `docs/adr/ADR-0019-lsp-tool-web-search-and-quickjs-wasm-event-console.md` |
+| `src/tools/` | 16-tool hybrid batch, LSP & Code Mode harness (`Batch`, `McpBatch`, `McpScript`, `LSP`, `builtin__web_search`, etc.) definitions, annotations, handlers | [src/tools/AGENTS.md](src/tools/AGENTS.md) |
+| `src/ui/mod.rs` | Inline single-binary HTML/CSS/JS control plane, Event Detail Field Terminal Viewer, Tasks-to-Event detail linkage, OAuth consent UI | [src/ui/AGENTS.md](src/ui/AGENTS.md) |
 
 ---
 

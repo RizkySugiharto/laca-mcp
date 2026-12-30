@@ -29,6 +29,7 @@ const SUPPORTED_CORE_TOOLS: &[&str] = &[
     "Edit",
     "Glob",
     "Grep",
+    "LSP",
     "Bash",
     "Monitor",
     "RepoMap",

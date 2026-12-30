@@ -148,7 +148,7 @@ enum Commands {
         #[arg(long, short = 'q')]
         query: Option<String>,
     },
-    /// Inspect LACA's own MCP info, all 15 tools, deferred built-ins, and cached downstream MCP tool schemas
+    /// Inspect LACA's own MCP info, all 16 tools, deferred built-ins, and cached downstream MCP tool schemas
     Tools {
         /// Filter to a specific source/server: laca | builtin | <server-name>
         #[arg(long)]
@@ -156,6 +156,11 @@ enum Commands {
         /// Output full JSON catalog including input schemas and server instructions
         #[arg(long)]
         json: bool,
+    },
+    /// Enable/disable the Agent tool or control whether local agent CLIs (agy, openclaude, claude, codex, gemini) are allowed
+    Agent {
+        /// Action: status | enable | disable | allow-cli | block-cli
+        action: String,
     },
     /// Manage OS login autostart
     Autostart {
@@ -321,6 +326,22 @@ async fn main() -> Result<()> {
                 &data_dir,
                 cfg.update.effective_check_interval_minutes(),
             );
+            println!(
+                "Agent Tool:         {}",
+                if cfg.agent.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            );
+            println!(
+                "Local Agent CLIs:   {}",
+                if cfg.agent.allow_cli_backends {
+                    "allowed"
+                } else {
+                    "blocked (agy, openclaude, claude, codex, gemini)"
+                }
+            );
             println!("Local Skills:       {}", all_skills.all().len());
             println!(
                 "Downstream MCPs:    {:?}",
@@ -339,6 +360,55 @@ async fn main() -> Result<()> {
             println!("Found {} local skill(s):", list.len());
             for s in list {
                 println!("  - {:<34} [{}]", s.name, s.source);
+            }
+            Ok(())
+        }
+        Commands::Agent { action } => {
+            let mut cfg = AppConfig::load_or_default(&data_dir)?;
+            match action.trim().to_ascii_lowercase().as_str() {
+                "enable" | "on" => {
+                    cfg.agent.enabled = true;
+                    cfg.save(&data_dir)?;
+                    println!("Agent tool enabled (saved to {}).", laca::config::config_path(&data_dir).display());
+                }
+                "disable" | "off" => {
+                    cfg.agent.enabled = false;
+                    cfg.save(&data_dir)?;
+                    println!("Agent tool disabled (saved to {}).", laca::config::config_path(&data_dir).display());
+                }
+                "allow-cli" | "cli-allow" | "allow_cli" => {
+                    cfg.agent.allow_cli_backends = true;
+                    cfg.save(&data_dir)?;
+                    println!("Local agent CLI backends ALLOWED (saved to {}).", laca::config::config_path(&data_dir).display());
+                }
+                "block-cli" | "cli-block" | "disable-cli" | "block_cli" => {
+                    cfg.agent.allow_cli_backends = false;
+                    cfg.save(&data_dir)?;
+                    println!("Local agent CLI backends BLOCKED (saved to {}).", laca::config::config_path(&data_dir).display());
+                }
+                "status" => {
+                    let mut blocked: Vec<String> = laca::security::DEFAULT_BLOCKED_AGENT_CLIS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect();
+                    blocked.extend(cfg.agent.blocked_cli_binaries.iter().cloned());
+                    println!("Agent Tool:         {}", if cfg.agent.enabled { "enabled" } else { "disabled" });
+                    println!(
+                        "Local Agent CLIs:   {}",
+                        if cfg.agent.allow_cli_backends {
+                            "allowed"
+                        } else {
+                            "blocked"
+                        }
+                    );
+                    println!("Blocked CLI list:   {}", blocked.join(", "));
+                    println!("Config file:        {}", laca::config::config_path(&data_dir).display());
+                }
+                other => {
+                    anyhow::bail!(
+                        "unknown `laca agent` action '{other}' (expected: status | enable | disable | allow-cli | block-cli)"
+                    );
+                }
             }
             Ok(())
         }

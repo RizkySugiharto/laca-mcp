@@ -81,7 +81,12 @@ pub async fn api_local_status(
     let update_interval = cfg.update.effective_check_interval_minutes();
     let update = crate::update::load_cached_update_info_with_interval(&state.data_dir, update_interval);
     let update_job = state.update_job.read().clone();
-    let laca_tools_count = crate::tools::list_tool_definitions(cfg.security.trust_annotations).len();
+    let laca_tools_count = crate::tools::list_tool_definitions_for_config(
+        cfg.security.trust_annotations,
+        cfg.agent.enabled,
+        cfg.agent.allow_cli_backends,
+    )
+    .len();
     let builtin_tools_count = crate::tools::tool_search::deferred_builtin_definitions(cfg.security.trust_annotations).len();
     let allowed_paths: Vec<Value> = state
         .guard
@@ -127,11 +132,15 @@ pub async fn api_local_status(
         "default_cwd": state.default_cwd.display().to_string(),
         "active_cwds": state.active_session_cwds(),
         "trust_annotations": cfg.security.trust_annotations,
+        "agent_enabled": cfg.agent.enabled,
+        "allow_cli_backends": cfg.agent.allow_cli_backends,
+        "blocked_cli_binaries_count": crate::security::DEFAULT_BLOCKED_AGENT_CLIS.len() + cfg.agent.blocked_cli_binaries.len(),
         "shell": cfg.shell.default_shell,
         "skills_total": state.skills.read().all().len(),
         "skills": skills,
         "downstream_servers": state.downstream.configured_server_names(),
         "downstream_status": state.downstream.server_statuses(),
+        "lsp": state.lsp.status_snapshot(&cfg.lsp),
         "tasks": tasks,
         "events": events,
     }))
@@ -386,6 +395,101 @@ pub async fn api_local_event_detail(
     }
 }
 
+pub async fn api_local_task_detail(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+) -> Response {
+    if let Err(r) = require_loopback(peer, &headers) {
+        return r;
+    }
+    let Some(full) = state.bg_tasks.get_full_detail(&task_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "ok": false,
+                "error": format!("Task '{task_id}' not found."),
+            })),
+        )
+            .into_response();
+    };
+
+    let origin_event = full
+        .summary
+        .origin_event_id
+        .and_then(|id| state.event_detail(id))
+        .map(|(event, detail)| json!({ "event": event, "detail": detail }));
+
+    let completion_event = full
+        .summary
+        .completion_event_id
+        .and_then(|id| state.event_detail(id))
+        .map(|(event, detail)| json!({ "event": event, "detail": detail }));
+
+    let kind_str = format!("{:?}", full.summary.kind).to_ascii_lowercase();
+    let status_str = format!("{:?}", full.summary.status).to_ascii_lowercase();
+    let is_err = matches!(
+        full.summary.status,
+        crate::state::TaskStatus::Failed | crate::state::TaskStatus::Stopped
+    );
+    let latency_ms = full.summary.finished_at.map(|fin| {
+        fin.signed_duration_since(full.summary.started_at)
+            .num_milliseconds()
+            .max(0) as u64
+    });
+
+    let req_payload = crate::state::AuditEventPayload::from_json(json!({
+        "task_id": full.summary.task_id,
+        "kind": kind_str,
+        "description": full.summary.description,
+        "status": status_str,
+        "started_at": full.summary.started_at,
+        "finished_at": full.summary.finished_at,
+        "exit_code": full.summary.exit_code,
+        "origin_event_id": full.summary.origin_event_id,
+        "completion_event_id": full.summary.completion_event_id,
+    }));
+    let resp_payload = crate::state::AuditEventPayload::from_json(json!({
+        "task_id": full.summary.task_id,
+        "status": status_str,
+        "exit_code": full.summary.exit_code,
+        "total_lines": full.summary.total_lines,
+        "output_truncated": full.output_truncated,
+        "final_result": full.final_result,
+        "output_lines": full.output_lines,
+    }));
+
+    let live_task = json!({
+        "event": {
+            "id": full.summary.completion_event_id.or(full.summary.origin_event_id).unwrap_or(0),
+            "timestamp": full.summary.finished_at.unwrap_or(full.summary.started_at),
+            "kind": format!("task.{kind_str}"),
+            "summary": format!("{} ({}): {}", full.summary.task_id, status_str, full.summary.description),
+            "client_ua": null,
+            "latency_ms": latency_ms,
+            "is_error": is_err,
+            "has_detail": true,
+        },
+        "detail": {
+            "method": format!("task.{kind_str}"),
+            "tool_name": full.summary.task_id,
+            "session_id": null,
+            "request": req_payload,
+            "response": resp_payload,
+        }
+    });
+
+    Json(json!({
+        "ok": true,
+        "task": full.summary,
+        "origin_event": origin_event,
+        "completion_event": completion_event,
+        "live_task": live_task,
+    }))
+    .into_response()
+}
+
 pub async fn api_refresh_downstream(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -571,6 +675,64 @@ pub async fn api_downstream_action(
                 .into_response()
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AgentPolicyRequest {
+    pub enabled: Option<bool>,
+    pub allow_cli_backends: Option<bool>,
+}
+
+pub async fn api_agent_policy(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<AgentPolicyRequest>,
+) -> Response {
+    if let Err(r) = require_loopback(peer, &headers) {
+        return r;
+    }
+    if req.enabled.is_none() && req.allow_cli_backends.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Provide `enabled` and/or `allow_cli_backends`." })),
+        )
+            .into_response();
+    }
+
+    let updated = {
+        let mut cfg = state.config.write();
+        if let Some(en) = req.enabled {
+            cfg.agent.enabled = en;
+        }
+        if let Some(allow_cli) = req.allow_cli_backends {
+            cfg.agent.allow_cli_backends = allow_cli;
+        }
+        cfg.clone()
+    };
+
+    if let Err(e) = updated.save(&state.data_dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Failed saving config.toml: {e:#}") })),
+        )
+            .into_response();
+    }
+
+    let msg = format!(
+        "agent policy updated: enabled={}, allow_cli_backends={}",
+        updated.agent.enabled, updated.agent.allow_cli_backends
+    );
+    state.record_event("agent.policy", msg, None, None, false);
+
+    Json(json!({
+        "ok": true,
+        "agent_enabled": updated.agent.enabled,
+        "allow_cli_backends": updated.agent.allow_cli_backends,
+        "blocked_cli_binaries": updated.agent.blocked_cli_binaries,
+        "blocked_cli_binaries_count": crate::security::DEFAULT_BLOCKED_AGENT_CLIS.len() + updated.agent.blocked_cli_binaries.len(),
+    }))
+    .into_response()
 }
 
 pub async fn api_revoke_all(
@@ -3245,13 +3407,16 @@ tbody td {
   outline-offset: 1px;
 }
 .modal.modal-event {
-  max-width: 980px;
+  max-width: min(980px, 100%);
   width: 100%;
+  min-width: 0;
   height: min(82vh, 720px);
+  max-height: 92vh;
   padding: 0;
   display: flex;
   flex-direction: column;
   position: relative;
+  overflow: hidden;
   background: var(--bg-panel);
   border: 1px solid var(--line-strong);
 }
@@ -3297,7 +3462,11 @@ tbody td {
   display: flex;
   align-items: stretch;
   gap: 2px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
+.event-tabs::-webkit-scrollbar { display: none; }
 .event-tab-btn {
   position: relative;
   min-height: 38px;
@@ -3376,6 +3545,257 @@ tbody td {
   color: var(--fg);
   font-family: var(--font-sans);
   font-size: 14px;
+}
+
+/* Task source switcher strip inside Event Detail Modal */
+.event-source-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-inset);
+}
+.event-source-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+  margin-right: 4px;
+}
+.event-source-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  padding: 0 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--line-strong);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition: color 140ms ease, border-color 140ms ease, background-color 140ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .event-source-pill:hover { color: var(--fg); border-color: var(--fg-muted); }
+}
+.event-source-pill[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+.event-source-pill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Event Detail Field Terminal Viewer Tab */
+.event-term-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-inset);
+}
+.event-term-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-panel);
+}
+.event-term-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.event-term-field-wrap {
+  flex: 1 1 240px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.event-term-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
+.term-obj-seg {
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-inset);
+}
+.term-obj-btn {
+  min-height: 30px;
+  padding: 0 10px;
+  background: transparent;
+  border: 0;
+  border-right: 1px solid var(--line);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+.term-obj-btn:last-child { border-right: 0; }
+@media (hover: hover) and (pointer: fine) {
+  .term-obj-btn:hover:not(:disabled) { color: var(--fg); background: var(--bg-panel-hover); }
+}
+.term-obj-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.term-obj-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.term-obj-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.event-term-select {
+  flex: 1 1 auto;
+  min-width: 160px;
+  max-width: 100%;
+  min-height: 30px;
+  padding: 0 10px;
+  background: var(--bg-inset);
+  color: var(--fg);
+  border: 1px solid var(--line-strong);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.event-term-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.term-toggle-btn {
+  min-height: 30px;
+  padding: 0 9px;
+  background: var(--bg-inset);
+  border: 1px solid var(--line-strong);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+.term-toggle-btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--fg);
+  background: rgba(255, 122, 26, 0.14);
+}
+.term-toggle-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.event-term-info {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-inset);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.event-term-path {
+  color: var(--accent);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.event-term-output {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 16px;
+  background: #080808;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--fg);
+  user-select: text;
+}
+.event-term-output.is-nowrap .ft-text {
+  white-space: pre;
+  overflow-wrap: normal;
+}
+.ft-row {
+  display: grid;
+  grid-template-columns: 44px 1fr;
+  gap: 12px;
+  align-items: start;
+  padding: 1px 0;
+}
+.event-term-output.hide-lineno .ft-row {
+  grid-template-columns: 1fr;
+}
+.event-term-output.hide-lineno .ft-ln {
+  display: none;
+}
+.ft-ln {
+  color: var(--fg-dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  user-select: none;
+  padding-right: 6px;
+  border-right: 1px solid rgba(39, 39, 39, 0.7);
+}
+.ft-text {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  color: var(--fg);
+}
+.ft-row.is-err .ft-text { color: #fecaca; }
+.ft-row.is-warn .ft-text { color: #fde68a; }
+.ft-row.is-hdr .ft-text { color: #ff9b4f; font-weight: 600; }
+.ft-empty {
+  color: var(--fg-dim);
+  padding: 24px 8px;
+  text-align: center;
+  line-height: 1.6;
+}
+@media (max-width: 768px) {
+  .modal-backdrop { padding: 8px; }
+  .modal.modal-event { height: min(94vh, 840px); max-height: 94vh; }
+  .event-tabs-bar, .event-source-bar, .event-term-toolbar, .event-term-info { padding-left: 12px; padding-right: 12px; }
+  .event-tab-btn { padding: 0 9px; font-size: 10.5px; }
+  .term-obj-btn, .event-term-select, .term-toggle-btn, .event-source-pill, .event-json-chip { min-height: 44px; padding: 0 10px; }
+  .event-term-group, .event-term-field-wrap { max-width: 100%; }
 }
 
 .hidden { display: none !important; }
@@ -3489,10 +3909,25 @@ tbody td {
 .laca-self-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 12px; }
 .laca-self-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .laca-self-title strong { font-size: 14px; letter-spacing: 0.02em; }
-.laca-self-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; }
+.laca-self-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+@media (max-width: 960px) { .laca-self-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 480px) { .laca-self-grid { grid-template-columns: 1fr; } }
 .laca-meta-cell { border: 1px solid var(--line); background: var(--bg-panel); padding: 8px 10px; min-width: 0; }
 .laca-meta-k { font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--fg-dim); margin-bottom: 4px; }
 .laca-meta-v { font-family: var(--mono); font-size: 12px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.laca-meta-v-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.policy-inline-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.policy-inline-item { display: inline-flex; align-items: center; gap: 6px; padding: 3px 6px 3px 8px; border: 1px solid var(--line-strong); background: var(--bg-inset); }
+.policy-inline-label { font-family: var(--mono); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--fg-dim); }
+.btn-xs { padding: 2px 7px; font-size: 10.5px; min-height: 22px; line-height: 1.2; }
+@media (max-width: 768px) {
+  .topbar-inner { flex-wrap: wrap; gap: 8px; }
+  .topbar-right { flex-wrap: wrap; max-width: 100%; }
+  .version-pill, #tunnel-badge { font-size: 10px; padding: 0 8px; }
+  .btn-xs { min-height: 44px; padding: 4px 10px; font-size: 11px; }
+  .policy-inline-group { width: 100%; min-width: 0; }
+  .policy-inline-item { width: 100%; justify-content: space-between; min-width: 0; }
+}
 .instructions-box {
   margin-top: 10px; border: 1px solid var(--line); background: #070707; padding: 10px 12px;
   font-family: var(--mono); font-size: 11.5px; line-height: 1.5; color: var(--fg-muted);
@@ -3786,11 +4221,12 @@ tbody td {
       <div class="table-scroll">
         <table>
           <colgroup>
-            <col style="width:18%;" />
-            <col style="width:12%;" />
-            <col style="width:14%;" />
-            <col style="width:46%;" />
+            <col style="width:17%;" />
             <col style="width:10%;" />
+            <col style="width:11%;" />
+            <col style="width:38%;" />
+            <col style="width:8%;" />
+            <col style="width:16%;" />
           </colgroup>
           <thead>
             <tr>
@@ -3799,6 +4235,7 @@ tbody td {
               <th>Status</th>
               <th>Description</th>
               <th>Lines</th>
+              <th>Event Detail</th>
             </tr>
           </thead>
           <tbody id="tasks-body"></tbody>
@@ -3866,6 +4303,21 @@ tbody td {
           <div class="laca-meta-cell"><div class="laca-meta-k">Tool Surface</div><div class="laca-meta-v" id="laca-meta-counts">--</div></div>
           <div class="laca-meta-cell"><div class="laca-meta-k">Confirmations</div><div class="laca-meta-v" id="laca-meta-trust">--</div></div>
           <div class="laca-meta-cell"><div class="laca-meta-k">Default Shell</div><div class="laca-meta-v" id="laca-meta-shell">--</div></div>
+          <div class="laca-meta-cell"><div class="laca-meta-k">LSP Servers</div><div class="laca-meta-v" id="laca-meta-lsp">--</div></div>
+          <div class="laca-meta-cell">
+            <div class="laca-meta-k">Agent Tool</div>
+            <div class="laca-meta-v-row">
+              <span class="mini-tag ok" id="laca-meta-agent-state">--</span>
+              <button class="btn btn-xs" type="button" id="btn-toggle-agent-card" aria-pressed="true">Disable</button>
+            </div>
+          </div>
+          <div class="laca-meta-cell">
+            <div class="laca-meta-k">Local Agent CLIs</div>
+            <div class="laca-meta-v-row">
+              <span class="mini-tag err" id="laca-meta-cli-state">--</span>
+              <button class="btn btn-xs" type="button" id="btn-toggle-cli-card" aria-pressed="false">Allow</button>
+            </div>
+          </div>
           <div class="laca-meta-cell"><div class="laca-meta-k">Starting CWD</div><div class="laca-meta-v" id="laca-meta-cwd">--</div></div>
         </div>
         <pre class="instructions-box hidden" id="laca-self-instructions"></pre>
@@ -4208,11 +4660,13 @@ tbody td {
       </div>
     </div>
     <div id="event-detail-meta" class="event-meta-strip"></div>
+    <div id="event-source-bar" class="event-source-bar hidden" role="group" aria-label="Task event sources"></div>
     <div class="event-tabs-bar">
       <div class="event-tabs" role="tablist" aria-label="Event payload views">
         <button class="event-tab-btn" role="tab" type="button" data-event-tab="response" aria-selected="true">Response</button>
         <button class="event-tab-btn" role="tab" type="button" data-event-tab="request" aria-selected="false">Request</button>
         <button class="event-tab-btn" role="tab" type="button" data-event-tab="raw" aria-selected="false">Raw JSON</button>
+        <button class="event-tab-btn" role="tab" type="button" data-event-tab="terminal" aria-selected="false">Terminal</button>
       </div>
       <div class="event-tab-meta">
         <span id="event-tab-bytes">--</span>
@@ -4222,6 +4676,34 @@ tbody td {
     </div>
     <div id="event-detail-body" class="event-detail-body" role="tabpanel">
       <div class="event-state-box">Select an event to load JSON details.</div>
+    </div>
+    <div id="event-term-shell" class="event-term-shell hidden" role="tabpanel" aria-label="Formatted Field Terminal Viewer">
+      <div class="event-term-toolbar">
+        <div class="event-term-group">
+          <span class="event-term-label">Object</span>
+          <div class="term-obj-seg" role="group" aria-label="Select payload object">
+            <button class="term-obj-btn" type="button" data-term-obj="response" aria-pressed="true">Response</button>
+            <button class="term-obj-btn" type="button" data-term-obj="request" aria-pressed="false">Request</button>
+            <button class="term-obj-btn" type="button" data-term-obj="raw" aria-pressed="false">Raw JSON</button>
+          </div>
+        </div>
+        <div class="event-term-field-wrap">
+          <label class="event-term-label" for="term-field-select">Field</label>
+          <select id="term-field-select" class="event-term-select" aria-label="Select field to print in terminal"></select>
+        </div>
+        <div class="event-term-group">
+          <button class="term-toggle-btn" type="button" id="btn-term-lineno" aria-pressed="true" title="Toggle line numbers">Line #</button>
+          <button class="term-toggle-btn" type="button" id="btn-term-wrap" aria-pressed="true" title="Toggle line wrapping">Wrap</button>
+          <button class="term-toggle-btn" type="button" id="btn-term-unescape" aria-pressed="true" title="Decode escaped \\n and \\t sequences inside strings">Unescape \n</button>
+        </div>
+      </div>
+      <div class="event-term-info">
+        <span>Path: <span id="term-active-path" class="event-term-path">--</span></span>
+        <span id="term-active-stats">--</span>
+      </div>
+      <div id="event-term-output" class="event-term-output" role="region" aria-label="Formatted terminal output">
+        <div class="ft-empty">Select an object and field above to render readable multiline output.</div>
+      </div>
     </div>
     <div class="logs-footer">
       <span id="event-detail-foot-meta" class="logs-status-meta">Lazy-loaded on demand</span>
@@ -4749,13 +5231,20 @@ function renderTables(d, force) {
   document.getElementById('active-cwds').innerHTML = cwds.map(w => `<div class="cwd-item" dir="auto">${esc(w)}</div>`).join('');
   document.getElementById('tasks-body').innerHTML = tasks.slice(0, 100).map(t => {
     const st = String(t.status || '').toLowerCase();
-    const stCls = st === 'completed' || st === 'done' ? 'ok' : (st === 'failed' || st === 'cancelled' ? 'err' : 'accent');
+    const stCls = st === 'completed' || st === 'done' ? 'ok' : (st === 'failed' || st === 'cancelled' || st === 'stopped' ? 'err' : 'accent');
+    const tid = t.task_id || '';
+    const linkedEv = t.completion_event_id || t.origin_event_id;
+    const chipText = linkedEv ? `JSON · #${linkedEv}` : 'Inspect';
+    const chipTitle = linkedEv
+      ? `Open related Event Detail (#${linkedEv}) & Terminal Field Viewer for ${tid}`
+      : `Open Live Task Detail & Terminal Field Viewer for ${tid}`;
     return `<tr>
-      <td class="td-mono">${cellBtn('Task ID', t.task_id || '--', midTrunc(t.task_id || '--', 20))}</td>
+      <td class="td-mono">${cellBtn('Task ID', tid || '--', midTrunc(tid || '--', 20))}</td>
       <td><span class="tag plain">${esc(t.kind || 'task')}</span></td>
       <td><span class="tag ${stCls}">${esc(t.status || 'unknown')}</span></td>
       <td>${cellBtn('Task Description', t.description || '--')}</td>
       <td class="td-mono td-muted">${esc(fmtNum(t.total_lines))}</td>
+      <td><button class="event-json-chip" type="button" data-open-task-id="${esc(tid)}" title="${esc(chipTitle)}" aria-label="${esc(chipTitle)}">${esc(chipText)}</button></td>
     </tr>`;
   }).join('');
   setEmptyState('tasks-empty', tasks.length === 0, Boolean(q && allTasks.length > 0), 'No background tasks', 'Background shell commands, monitors, and async agents appear here while running.');
@@ -5447,10 +5936,20 @@ document.getElementById('btn-logs-copy').addEventListener('click', (e) => {
   copyRaw(text, 'Logs', e.currentTarget);
 });
 
-// Lazy Event Detail Modal (JSON viewer with syntax tinting + client-side cache)
+// Lazy Event Detail Modal (JSON viewer + Field Terminal Viewer + Task linkage)
 const eventDetailModal = document.getElementById('event-detail-modal');
 const eventDetailBody = document.getElementById('event-detail-body');
 const eventDetailMeta = document.getElementById('event-detail-meta');
+const eventSourceBar = document.getElementById('event-source-bar');
+const eventTermShell = document.getElementById('event-term-shell');
+const termObjBtns = Array.from(document.querySelectorAll('[data-term-obj]'));
+const termFieldSelect = document.getElementById('term-field-select');
+const termActivePathEl = document.getElementById('term-active-path');
+const termActiveStatsEl = document.getElementById('term-active-stats');
+const eventTermOutput = document.getElementById('event-term-output');
+const btnTermLineNo = document.getElementById('btn-term-lineno');
+const btnTermWrap = document.getElementById('btn-term-wrap');
+const btnTermUnescape = document.getElementById('btn-term-unescape');
 const eventRevealBtn = document.getElementById('btn-event-reveal');
 const eventTabBtns = Array.from(document.querySelectorAll('[data-event-tab]'));
 const eventDetailCache = new Map();
@@ -5460,8 +5959,282 @@ let activeEventFromCache = false;
 let activeEventError = '';
 let activeEventLoading = false;
 let activeEventId = null;
+let activeTaskId = null;
+let activeTaskBundle = null; // { task, origin_event, completion_event, live_task }
+let activeTaskSourceKey = 'live'; // 'completion' | 'origin' | 'live'
 let eventSecretsRevealed = false;
 let eventLastFocus = null;
+
+// Field Terminal Viewer state
+let activeTermObj = 'response'; // 'response' | 'request' | 'raw'
+let activeTermFieldPath = '';
+let termShowLineNo = true;
+let termWrapLines = true;
+let termUnescape = true;
+let lastRenderedTermText = '';
+let discoveredTermFields = [];
+
+function getSanitizedEventObject(objKey) {
+  if (!activeEventRecord) return null;
+  let safeRaw = activeEventRecord;
+  try {
+    safeRaw = JSON.parse(redactLogText(JSON.stringify(activeEventRecord), eventSecretsRevealed));
+  } catch (_) {
+    safeRaw = activeEventRecord;
+  }
+  const detail = safeRaw && safeRaw.detail ? safeRaw.detail : null;
+  if (objKey === 'raw') return safeRaw;
+  if (objKey === 'request') return detail && detail.request ? detail.request.data : null;
+  return detail && detail.response ? detail.response.data : null;
+}
+
+function collectObjectFields(rootVal) {
+  const entries = [];
+  if (rootVal === null || rootVal === undefined) return entries;
+
+  const MAX_ENTRIES = 120;
+  function scoreEntry(path, val) {
+    if (typeof val === 'string') {
+      const hasNl = val.includes('\n') || val.includes('\\n');
+      const keyBoost = /(preview|text|code|final_result|error|stderr|stdout|message|output|content)$/i.test(path) ? 5000 : 0;
+      return keyBoost + (hasNl ? 2000 : 0) + Math.min(val.length, 4000);
+    }
+    if (Array.isArray(val) && val.length > 0 && val.every((x) => typeof x === 'string')) {
+      return 3500 + Math.min(val.length * 40, 2000);
+    }
+    return 10;
+  }
+
+  function describeVal(val) {
+    if (typeof val === 'string') {
+      const lines = val.split(/\r?\n/).length;
+      return lines > 1 ? `multiline · ${lines}L · ${fmtNum(val.length)}c` : `string · ${fmtNum(val.length)}c`;
+    }
+    if (Array.isArray(val)) {
+      return val.every((x) => typeof x === 'string')
+        ? `lines[${val.length}]`
+        : `array[${val.length}]`;
+    }
+    if (val && typeof val === 'object') {
+      return `object{${Object.keys(val).length}}`;
+    }
+    return typeof val;
+  }
+
+  function walk(val, path, depth) {
+    if (entries.length >= MAX_ENTRIES) return;
+    if (path) {
+      entries.push({
+        path,
+        value: val,
+        meta: describeVal(val),
+        score: scoreEntry(path, val),
+      });
+    }
+    if (depth >= 5 || val === null || typeof val !== 'object') return;
+    if (Array.isArray(val)) {
+      const cap = Math.min(val.length, 12);
+      for (let i = 0; i < cap; i++) {
+        const item = val[i];
+        if (item !== null && typeof item === 'object') {
+          walk(item, `${path}[${i}]`, depth + 1);
+        }
+      }
+      return;
+    }
+    for (const k of Object.keys(val)) {
+      const nextPath = path ? `${path}.${k}` : k;
+      walk(val[k], nextPath, depth + 1);
+    }
+  }
+
+  walk(rootVal, '', 0);
+  entries.sort((a, b) => b.score - a.score);
+  entries.push({
+    path: '$',
+    value: rootVal,
+    meta: 'entire object (pretty JSON)',
+    score: -1,
+  });
+  return entries;
+}
+
+function unescapeEmbeddedText(str) {
+  if (!termUnescape || typeof str !== 'string') return str;
+  // Only decode literal backslash-n / backslash-t / backslash-r sequences when present
+  if (!str.includes('\\n') && !str.includes('\\t') && !str.includes('\\r')) return str;
+  return str
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\\t/g, '  ')
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, '\\');
+}
+
+function formatFieldForTerminal(val) {
+  if (val === undefined) return '';
+  if (val === null) return 'null';
+  if (typeof val === 'string') return unescapeEmbeddedText(val);
+  if (Array.isArray(val) && val.every((x) => typeof x === 'string')) {
+    return val.map((line) => unescapeEmbeddedText(line)).join('\n');
+  }
+  if (typeof val === 'object') {
+    return JSON.stringify(val, null, 2);
+  }
+  return String(val);
+}
+
+function classifyTermLine(line) {
+  if (/^\s*(===|---)/.test(line)) return ' is-hdr';
+  if (/(Traceback|TypeError:|ValueError:|SyntaxError:|RuntimeError:|Exception:|Error:|ERROR|FAILED|\bpanic)/i.test(line)) return ' is-err';
+  if (/(Warning:|WARN\b)/i.test(line)) return ' is-warn';
+  return '';
+}
+
+function renderFieldTerminal(preserveFieldSelection) {
+  const availability = {
+    response: getSanitizedEventObject('response') != null,
+    request: getSanitizedEventObject('request') != null,
+    raw: getSanitizedEventObject('raw') != null,
+  };
+  if (!availability[activeTermObj]) {
+    activeTermObj = availability.response ? 'response' : (availability.request ? 'request' : 'raw');
+  }
+  termObjBtns.forEach((btn) => {
+    const k = btn.dataset.termObj;
+    btn.disabled = !availability[k];
+    btn.setAttribute('aria-pressed', activeTermObj === k ? 'true' : 'false');
+  });
+
+  const rootObj = getSanitizedEventObject(activeTermObj);
+  discoveredTermFields = collectObjectFields(rootObj);
+
+  if (!preserveFieldSelection || !discoveredTermFields.some((f) => f.path === activeTermFieldPath)) {
+    activeTermFieldPath = discoveredTermFields.length > 0 ? discoveredTermFields[0].path : '';
+  }
+
+  if (discoveredTermFields.length === 0) {
+    termFieldSelect.innerHTML = '<option value="">(no fields)</option>';
+    termFieldSelect.disabled = true;
+    termActivePathEl.textContent = activeTermObj;
+    termActiveStatsEl.textContent = 'Empty payload';
+    lastRenderedTermText = '';
+    eventTermOutput.innerHTML = `<div class="ft-empty">No ${esc(activeTermObj)} payload recorded for this event. Try selecting another object above.</div>`;
+    return;
+  }
+
+  termFieldSelect.disabled = false;
+  termFieldSelect.innerHTML = discoveredTermFields.map((f) => {
+    const label = f.path === '$' ? `(entire ${activeTermObj} object)` : f.path;
+    const sel = f.path === activeTermFieldPath ? ' selected' : '';
+    return `<option value="${esc(f.path)}"${sel}>${esc(label)}  [${esc(f.meta)}]</option>`;
+  }).join('');
+
+  const chosen = discoveredTermFields.find((f) => f.path === activeTermFieldPath) || discoveredTermFields[0];
+  const rendered = formatFieldForTerminal(chosen.value);
+  lastRenderedTermText = rendered;
+
+  const fullPathLabel = chosen.path === '$' ? activeTermObj : `${activeTermObj}.${chosen.path}`;
+  const lines = rendered.split(/\r?\n/);
+  termActivePathEl.textContent = fullPathLabel;
+  termActiveStatsEl.textContent = `${fmtNum(lines.length)} line${lines.length === 1 ? '' : 's'} · ${fmtNum(rendered.length)} chars · ${eventSecretsRevealed ? 'Secrets visible' : 'Secrets masked'}`;
+
+  eventTermOutput.classList.toggle('hide-lineno', !termShowLineNo);
+  eventTermOutput.classList.toggle('is-nowrap', !termWrapLines);
+  btnTermLineNo.setAttribute('aria-pressed', termShowLineNo ? 'true' : 'false');
+  btnTermWrap.setAttribute('aria-pressed', termWrapLines ? 'true' : 'false');
+  btnTermUnescape.setAttribute('aria-pressed', termUnescape ? 'true' : 'false');
+
+  if (rendered.length === 0) {
+    eventTermOutput.innerHTML = '<div class="ft-empty">(empty string)</div>';
+    return;
+  }
+  const MAX_LINES = 4000;
+  const shown = lines.slice(0, MAX_LINES);
+  let html = shown.map((line, i) => {
+    const cls = classifyTermLine(line);
+    return `<div class="ft-row${cls}"><span class="ft-ln">${i + 1}</span><pre class="ft-text">${line.length ? esc(line) : ' '}</pre></div>`;
+  }).join('');
+  if (lines.length > MAX_LINES) {
+    html += `<div class="ft-empty">... (${fmtNum(lines.length - MAX_LINES)} more lines omitted in preview; use Copy Terminal for full output)</div>`;
+  }
+  eventTermOutput.innerHTML = html;
+}
+
+termObjBtns.forEach((btn) => {
+  btn.addEventListener('click', () => {
+    if (btn.disabled) return;
+    activeTermObj = btn.dataset.termObj;
+    renderFieldTerminal(false);
+  });
+});
+termFieldSelect.addEventListener('change', () => {
+  activeTermFieldPath = termFieldSelect.value;
+  renderFieldTerminal(true);
+});
+btnTermLineNo.addEventListener('click', () => {
+  termShowLineNo = !termShowLineNo;
+  renderFieldTerminal(true);
+});
+btnTermWrap.addEventListener('click', () => {
+  termWrapLines = !termWrapLines;
+  renderFieldTerminal(true);
+});
+btnTermUnescape.addEventListener('click', () => {
+  termUnescape = !termUnescape;
+  renderFieldTerminal(true);
+});
+
+function renderTaskSourceBar() {
+  if (!activeTaskBundle) {
+    eventSourceBar.classList.add('hidden');
+    eventSourceBar.innerHTML = '';
+    return;
+  }
+  const pills = [];
+  if (activeTaskBundle.completion_event) {
+    const cid = activeTaskBundle.completion_event.event?.id;
+    pills.push({ key: 'completion', label: cid ? `Completion Event (#${cid})` : 'Completion Event' });
+  }
+  if (activeTaskBundle.origin_event) {
+    const oid = activeTaskBundle.origin_event.event?.id;
+    pills.push({ key: 'origin', label: oid ? `Origin Event (#${oid})` : 'Origin Event' });
+  }
+  if (activeTaskBundle.live_task) {
+    pills.push({ key: 'live', label: 'Live Task Output' });
+  }
+  if (pills.length === 0) {
+    eventSourceBar.classList.add('hidden');
+    return;
+  }
+  eventSourceBar.classList.remove('hidden');
+  eventSourceBar.innerHTML = `<span class="event-source-label">Task Source</span>` + pills.map((p) => {
+    const sel = activeTaskSourceKey === p.key;
+    return `<button class="event-source-pill" type="button" data-task-source="${esc(p.key)}" aria-pressed="${sel ? 'true' : 'false'}">${esc(p.label)}</button>`;
+  }).join('');
+}
+
+eventSourceBar.addEventListener('click', (e) => {
+  const pill = e.target.closest('[data-task-source]');
+  if (!pill || !activeTaskBundle) return;
+  const key = pill.dataset.taskSource;
+  selectTaskSource(key);
+});
+
+function selectTaskSource(key) {
+  if (!activeTaskBundle) return;
+  if (key === 'completion' && activeTaskBundle.completion_event) {
+    activeTaskSourceKey = 'completion';
+    activeEventRecord = activeTaskBundle.completion_event;
+  } else if (key === 'origin' && activeTaskBundle.origin_event) {
+    activeTaskSourceKey = 'origin';
+    activeEventRecord = activeTaskBundle.origin_event;
+  } else {
+    activeTaskSourceKey = 'live';
+    activeEventRecord = activeTaskBundle.live_task;
+  }
+  renderEventDetail();
+}
 
 function fmtBytes(n) {
   const b = Number(n || 0);
@@ -5501,6 +6274,9 @@ function highlightJsonHtml(jsonStr) {
 }
 
 function activeEventTabText() {
+  if (activeEventTab === 'terminal') {
+    return lastRenderedTermText || '';
+  }
   if (!activeEventRecord) return '';
   const detail = activeEventRecord.detail || null;
   let val = null;
@@ -5526,28 +6302,44 @@ function renderEventDetail() {
   const truncEl = document.getElementById('event-tab-truncated');
   const bytesEl = document.getElementById('event-tab-bytes');
   const footEl = document.getElementById('event-detail-foot-meta');
+  const copyTabBtn = document.getElementById('btn-event-copy-tab');
+  const isTermTab = activeEventTab === 'terminal';
 
   cachedEl.classList.toggle('hidden', !activeEventFromCache || activeEventLoading || Boolean(activeEventError));
+  renderTaskSourceBar();
 
   if (activeEventLoading) {
+    eventTermShell.classList.add('hidden');
+    eventDetailBody.classList.remove('hidden');
     truncEl.classList.add('hidden');
     bytesEl.textContent = 'Loading...';
-    footEl.textContent = 'Fetching /api/local/events/' + (activeEventId || '');
+    footEl.textContent = activeTaskId
+      ? ('Fetching /api/local/tasks/' + activeTaskId + '/detail')
+      : ('Fetching /api/local/events/' + (activeEventId || ''));
     eventDetailBody.innerHTML = '<div class="event-state-box"><span class="laca-spinner" aria-hidden="true"></span><span>Fetching event JSON payload...</span></div>';
     return;
   }
   if (activeEventError) {
+    eventTermShell.classList.add('hidden');
+    eventDetailBody.classList.remove('hidden');
     truncEl.classList.add('hidden');
     bytesEl.textContent = 'Error';
-    footEl.textContent = 'Failed to load event #' + (activeEventId || '');
+    footEl.textContent = activeTaskId
+      ? ('Failed to load task ' + activeTaskId)
+      : ('Failed to load event #' + (activeEventId || ''));
     eventDetailBody.innerHTML = `<div class="event-state-box"><strong>Unable to load event details</strong><span>${esc(activeEventError)}</span><button class="btn" type="button" id="btn-event-retry">Retry</button></div>`;
     const retryBtn = document.getElementById('btn-event-retry');
-    if (retryBtn && activeEventId != null) {
-      retryBtn.addEventListener('click', () => loadEventDetail(activeEventId, true));
+    if (retryBtn) {
+      retryBtn.addEventListener('click', () => {
+        if (activeTaskId) loadTaskDetail(activeTaskId);
+        else if (activeEventId != null) loadEventDetail(activeEventId, true);
+      });
     }
     return;
   }
   if (!activeEventRecord) {
+    eventTermShell.classList.add('hidden');
+    eventDetailBody.classList.remove('hidden');
     truncEl.classList.add('hidden');
     bytesEl.textContent = '--';
     return;
@@ -5559,7 +6351,7 @@ function renderEventDetail() {
   kindEl.textContent = ev.kind || 'event';
   kindEl.className = 'tag ' + (ev.is_error ? 'err' : 'plain');
   document.getElementById('event-detail-title').textContent = detail.tool_name || detail.method || ev.summary || 'Event Detail';
-  document.getElementById('event-detail-id').textContent = '#' + (ev.id != null ? ev.id : '--');
+  document.getElementById('event-detail-id').textContent = ev.id ? ('#' + ev.id) : (activeTaskId ? activeTaskId : '#--');
   document.getElementById('event-detail-status').classList.toggle('hidden', !ev.is_error);
 
   const metaParts = [];
@@ -5569,6 +6361,21 @@ function renderEventDetail() {
   if (detail.session_id) metaParts.push(`<span class="event-meta-item">Session <strong>${esc(detail.session_id)}</strong></span>`);
   if (ev.client_ua) metaParts.push(`<span class="event-meta-item">UA <strong>${esc(midTrunc(ev.client_ua, 36))}</strong></span>`);
   eventDetailMeta.innerHTML = metaParts.join('');
+
+  if (isTermTab) {
+    eventDetailBody.classList.add('hidden');
+    eventTermShell.classList.remove('hidden');
+    truncEl.classList.add('hidden');
+    renderFieldTerminal(false);
+    bytesEl.textContent = fmtBytes(lastRenderedTermText.length);
+    copyTabBtn.textContent = 'Copy Terminal';
+    footEl.textContent = `Field Terminal Viewer · ${eventSecretsRevealed ? 'Secrets visible' : 'Secrets masked'}`;
+    return;
+  }
+
+  eventTermShell.classList.add('hidden');
+  eventDetailBody.classList.remove('hidden');
+  copyTabBtn.textContent = 'Copy Tab';
 
   const payloadMeta = activeEventTab === 'request' ? detail.request : (activeEventTab === 'response' ? detail.response : null);
   const isTrunc = activeEventTab === 'raw'
@@ -5593,6 +6400,8 @@ function renderEventDetail() {
 
 async function loadEventDetail(id, forceRefetch) {
   activeEventId = id;
+  activeTaskId = null;
+  activeTaskBundle = null;
   activeEventError = '';
   if (!forceRefetch && eventDetailCache.has(id)) {
     activeEventRecord = eventDetailCache.get(id);
@@ -5616,13 +6425,57 @@ async function loadEventDetail(id, forceRefetch) {
       const oldestKey = eventDetailCache.keys().next().value;
       eventDetailCache.delete(oldestKey);
     }
-    if (activeEventId === id) {
+    if (activeEventId === id && !activeTaskId) {
       activeEventRecord = rec;
       activeEventLoading = false;
       renderEventDetail();
     }
   } catch (err) {
-    if (activeEventId === id) {
+    if (activeEventId === id && !activeTaskId) {
+      activeEventLoading = false;
+      activeEventError = err.message || 'Unknown error';
+      renderEventDetail();
+    }
+  }
+}
+
+async function loadTaskDetail(taskId) {
+  activeTaskId = taskId;
+  activeEventId = null;
+  activeTaskBundle = null;
+  activeEventRecord = null;
+  activeEventFromCache = false;
+  activeEventError = '';
+  activeEventLoading = true;
+  renderEventDetail();
+  try {
+    const r = await fetch('/api/local/tasks/' + encodeURIComponent(String(taskId)) + '/detail');
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok || body.ok === false) {
+      throw new Error(body.error || ('HTTP ' + r.status));
+    }
+    if (activeTaskId !== taskId) return;
+    activeTaskBundle = {
+      task: body.task || null,
+      origin_event: body.origin_event || null,
+      completion_event: body.completion_event || null,
+      live_task: body.live_task || null,
+    };
+    activeEventLoading = false;
+    // Prefer completion event if finished & present; otherwise live task output (origin event remains 1 click away)
+    const statusLower = String(body.task?.status || '').toLowerCase();
+    const isFinished = statusLower === 'completed' || statusLower === 'failed' || statusLower === 'stopped';
+    if (isFinished && activeTaskBundle.completion_event) {
+      selectTaskSource('completion');
+    } else if (activeTaskBundle.live_task) {
+      selectTaskSource('live');
+    } else if (activeTaskBundle.origin_event) {
+      selectTaskSource('origin');
+    } else {
+      renderEventDetail();
+    }
+  } catch (err) {
+    if (activeTaskId === taskId) {
       activeEventLoading = false;
       activeEventError = err.message || 'Unknown error';
       renderEventDetail();
@@ -5641,6 +6494,17 @@ function openEventDetail(id) {
   loadEventDetail(numId, false);
 }
 
+function openTaskDetail(taskId) {
+  const cleanId = String(taskId || '').trim();
+  if (!cleanId) return;
+  eventLastFocus = document.activeElement;
+  activeEventTab = 'response';
+  document.body.style.overflow = 'hidden';
+  eventDetailModal.classList.add('open');
+  document.getElementById('btn-event-close').focus();
+  loadTaskDetail(cleanId);
+}
+
 function closeEventDetail() {
   eventDetailModal.classList.remove('open');
   document.body.style.overflow = '';
@@ -5650,6 +6514,11 @@ function closeEventDetail() {
 }
 
 document.addEventListener('click', (e) => {
+  const taskBtn = e.target.closest('[data-open-task-id]');
+  if (taskBtn) {
+    openTaskDetail(taskBtn.dataset.openTaskId);
+    return;
+  }
   const btn = e.target.closest('[data-open-event-id]');
   if (!btn) return;
   openEventDetail(btn.dataset.openEventId);
@@ -5844,8 +6713,8 @@ function syncV06FromStatus(d) {
     document.getElementById('upd-info-link').href = _infoUrl;
   }
 
-  const lc = Number(d.laca_tools_count || 15);
-  const bc = Number(d.builtin_tools_count || 4);
+  const lc = Number(d.laca_tools_count || 16);
+  const bc = Number(d.builtin_tools_count || 5);
   const dsCount = (d.downstream_status || []).reduce((acc, s) => acc + Number(s.cached_tools || 0), 0);
   document.getElementById('count-tools').textContent = fmtNum(lc + bc + dsCount);
   document.getElementById('laca-self-version').textContent = ver;
@@ -5853,8 +6722,51 @@ function syncV06FromStatus(d) {
   document.getElementById('laca-meta-counts').textContent = `${lc} top-level + ${bc} built-in`;
   document.getElementById('laca-meta-trust').textContent = d.trust_annotations ? 'Relaxed (auto-run)' : 'Standard (confirm)';
   document.getElementById('laca-meta-shell').textContent = d.shell || '--';
+  const lspEl = document.getElementById('laca-meta-lsp');
+  if (lspEl) {
+    const lsp = d.lsp || {};
+    const avail = Array.isArray(lsp.available_servers) ? lsp.available_servers : [];
+    const active = Array.isArray(lsp.active_instances) ? lsp.active_instances.filter(x => x.state === 'ready') : [];
+    if (lsp.enabled === false) {
+      lspEl.textContent = 'Disabled';
+      lspEl.title = 'LSP disabled in config.toml';
+    } else if (avail.length === 0) {
+      lspEl.textContent = '0 detected';
+      lspEl.title = 'Install rust-analyzer, gopls, typescript-language-server, or pyright, or configure [lsp.servers]';
+    } else {
+      const names = avail.map(s => s.name).join(', ');
+      lspEl.textContent = `${avail.length} ready (${active.length} active)`;
+      lspEl.title = `Available: ${names}` + (active.length ? ` | Active: ${active.map(a => a.server + ' @ ' + a.workspace_root).join('; ')}` : '');
+    }
+  }
   document.getElementById('laca-meta-cwd').textContent = d.default_cwd || '--';
   document.getElementById('laca-meta-cwd').title = d.default_cwd || '';
+
+  const agentOn = d.agent_enabled !== false;
+  const cliOn = d.allow_cli_backends === true;
+  const agentSt = document.getElementById('laca-meta-agent-state');
+  const agentBtn = document.getElementById('btn-toggle-agent-card');
+  if (agentSt && agentBtn) {
+    agentSt.textContent = agentOn ? 'enabled' : 'disabled';
+    agentSt.className = 'mini-tag ' + (agentOn ? 'ok' : 'err');
+    agentBtn.textContent = agentOn ? 'Disable' : 'Enable';
+    agentBtn.setAttribute('aria-pressed', String(agentOn));
+    agentBtn.title = agentOn
+      ? 'Disable Agent(action="run") across direct, Batch, McpBatch, and McpScript calls.'
+      : 'Enable Agent(action="run") tool.';
+  }
+  const cliSt = document.getElementById('laca-meta-cli-state');
+  const cliBtn = document.getElementById('btn-toggle-cli-card');
+  if (cliSt && cliBtn) {
+    const blockedCount = Number(d.blocked_cli_binaries_count || 5);
+    cliSt.textContent = cliOn ? 'allowed' : `blocked (${blockedCount})`;
+    cliSt.className = 'mini-tag ' + (cliOn ? 'warn' : 'ok');
+    cliBtn.textContent = cliOn ? 'Block' : 'Allow';
+    cliBtn.setAttribute('aria-pressed', String(cliOn));
+    cliBtn.title = cliOn
+      ? 'Block local agent CLIs (agy, openclaude, claude, codex, gemini) in Agent fallback & Bash.'
+      : 'Allow local agent CLIs in Agent fallback & Bash.';
+  }
 
   if (d.update_job) {
     syncUpdateJobUI(d.update_job);
@@ -5923,17 +6835,32 @@ function renderToolsExplorer() {
   const sel = toolsSelectedServer.toLowerCase();
   if (sel === 'all' || sel === 'laca') {
     const info = cat.laca_server;
+    const agentOn = info.agent_enabled !== false;
+    const cliOn = info.allow_cli_backends === true;
+    const blockedCount = 5 + (Array.isArray(info.blocked_cli_binaries) ? info.blocked_cli_binaries.length : 0);
     metaStrip.classList.remove('hidden');
     metaStrip.innerHTML = `
       <div class="tools-meta-row">
         <span><strong style="color:var(--fg);">LACA (${esc(info.server_name)})</strong> · v${esc(info.version)} · ${esc(info.transport)} · ${info.laca_tools_count} top-level + ${info.builtin_tools_count} built-in · ${info.trust_annotations ? 'Relaxed' : 'Standard'} annotations</span>
-        <button class="btn btn-compact" type="button" id="btn-tools-meta-instr">Toggle Instructions</button>
+        <div class="policy-inline-group">
+          <div class="policy-inline-item">
+            <span class="policy-inline-label">Agent</span>
+            <span class="mini-tag ${agentOn ? 'ok' : 'err'}">${agentOn ? 'enabled' : 'disabled'}</span>
+            <button class="btn btn-xs" type="button" data-policy-toggle="enabled" data-policy-next="${agentOn ? 'false' : 'true'}" aria-pressed="${agentOn}">${agentOn ? 'Disable' : 'Enable'}</button>
+          </div>
+          <div class="policy-inline-item">
+            <span class="policy-inline-label">Local CLIs</span>
+            <span class="mini-tag ${cliOn ? 'warn' : 'ok'}">${cliOn ? 'allowed' : 'blocked (' + blockedCount + ')'}</span>
+            <button class="btn btn-xs" type="button" data-policy-toggle="allow_cli_backends" data-policy-next="${cliOn ? 'false' : 'true'}" aria-pressed="${cliOn}">${cliOn ? 'Block' : 'Allow'}</button>
+          </div>
+          <button class="btn btn-compact" type="button" id="btn-tools-meta-instr">Toggle Instructions</button>
+        </div>
       </div>
       <pre class="instructions-box hidden" id="tools-meta-instr-pre">${esc(info.instructions || '')}</pre>
     `;
   } else if (sel === 'builtin') {
     metaStrip.classList.remove('hidden');
-    metaStrip.innerHTML = `<div class="tools-meta-row"><span><strong style="color:var(--fg);">Deferred Built-ins</strong> — reached via <code>ToolSearch(invoke_tool="builtin__...")</code> without expanding the frozen 15-tool top-level surface.</span></div>`;
+    metaStrip.innerHTML = `<div class="tools-meta-row"><span><strong style="color:var(--fg);">Deferred Built-ins</strong> — reached via <code>ToolSearch(invoke_tool="builtin__...")</code> without expanding the static 16-tool top-level surface.</span></div>`;
   } else {
     const ds = (cat.downstream_servers || []).find(s => s.status.name.toLowerCase() === sel);
     if (ds) {
@@ -6000,17 +6927,26 @@ function renderToolsExplorer() {
     const firstDesc = String(t.description || '').replace(/\s+/g, ' ').trim();
     const srcLabel = t.source === 'laca' ? 'LACA' : (t.source === 'builtin' ? 'Built-in' : t.server_name);
     const paramLabel = t.required_count > 0 ? `${t.param_count} (${t.required_count}*)` : `${t.param_count}`;
+    let stateCell = toolFlagBadges(t);
+    if (t.source === 'laca' && t.name === 'Agent') {
+      const isOff = String(t.state || '').toLowerCase() === 'disabled';
+      stateCell = `<div class="badge-row" style="justify-content:space-between;width:100%;">
+        ${toolFlagBadges(t)}
+        <button class="btn btn-xs" type="button" data-policy-toggle="enabled" data-policy-next="${isOff ? 'true' : 'false'}" aria-label="${isOff ? 'Enable Agent tool' : 'Disable Agent tool'}">${isOff ? 'Enable' : 'Disable'}</button>
+      </div>`;
+    }
     return `<tr class="is-clickable" data-tool-row-idx="${idx}" style="cursor:pointer;">
       <td class="td-mono" title="${esc(t.full_name)}"><strong>${esc(t.name)}</strong>${sub}</td>
       <td class="td-mono td-muted" title="${esc(srcLabel)}">${esc(srcLabel)}</td>
       <td title="${esc(firstDesc)}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(firstDesc || '--')}</td>
       <td class="td-mono td-muted">${esc(paramLabel)}</td>
-      <td>${toolFlagBadges(t)}</td>
+      <td>${stateCell}</td>
     </tr>`;
   }).join('');
 
   tbody.querySelectorAll('tr[data-tool-row-idx]').forEach(tr => {
-    tr.addEventListener('click', () => {
+    tr.addEventListener('click', (e) => {
+      if (e.target.closest('button[data-policy-toggle]')) return;
       const row = rows[Number(tr.getAttribute('data-tool-row-idx'))];
       if (row && row.kind === 'tool') openToolDetail(row.tool, row.server_instructions);
     });
@@ -6125,6 +7061,62 @@ document.getElementById('btn-refresh-tools').addEventListener('click', async (e)
   } finally {
     btn.disabled = false;
   }
+});
+
+async function updateAgentPolicy(patch, triggerBtn) {
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    const r = await fetch('/api/local/agent-policy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok || !body.ok) {
+      throw new Error(body.error || ('HTTP ' + r.status));
+    }
+    if (lastStatusSnapshot) {
+      lastStatusSnapshot.agent_enabled = body.agent_enabled;
+      lastStatusSnapshot.allow_cli_backends = body.allow_cli_backends;
+      if (typeof body.blocked_cli_binaries_count === 'number') {
+        lastStatusSnapshot.blocked_cli_binaries_count = body.blocked_cli_binaries_count;
+      }
+      if (typeof syncV06FromStatus === 'function') syncV06FromStatus(lastStatusSnapshot);
+    }
+    if (toolsCatalogCache && toolsCatalogCache.laca_server) {
+      toolsCatalogCache.laca_server.agent_enabled = body.agent_enabled;
+      toolsCatalogCache.laca_server.allow_cli_backends = body.allow_cli_backends;
+      const agentRow = (toolsCatalogCache.laca_tools || []).find(t => t.name === 'Agent');
+      if (agentRow) agentRow.state = body.agent_enabled ? 'live' : 'disabled';
+      renderToolsExplorer();
+    }
+    const parts = [];
+    if (patch.enabled !== undefined) parts.push(`Agent tool ${body.agent_enabled ? 'enabled' : 'disabled'}`);
+    if (patch.allow_cli_backends !== undefined) parts.push(`Local agent CLIs ${body.allow_cli_backends ? 'allowed' : 'blocked'}`);
+    showToast(parts.join(' · ') + ' (saved to config.toml).');
+    await Promise.all([loadStatus(), fetchToolsCatalog(true)]);
+  } catch (err) {
+    showToast('Failed updating Agent policy: ' + err.message, true);
+  } finally {
+    if (triggerBtn) triggerBtn.disabled = false;
+  }
+}
+
+document.getElementById('btn-toggle-agent-card').addEventListener('click', (e) => {
+  const cur = lastStatusSnapshot ? lastStatusSnapshot.agent_enabled !== false : true;
+  updateAgentPolicy({ enabled: !cur }, e.currentTarget);
+});
+document.getElementById('btn-toggle-cli-card').addEventListener('click', (e) => {
+  const cur = lastStatusSnapshot ? lastStatusSnapshot.allow_cli_backends === true : false;
+  updateAgentPolicy({ allow_cli_backends: !cur }, e.currentTarget);
+});
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-policy-toggle]');
+  if (!btn) return;
+  e.stopPropagation();
+  const key = btn.getAttribute('data-policy-toggle');
+  const next = btn.getAttribute('data-policy-next') === 'true';
+  updateAgentPolicy({ [key]: next }, btn);
 });
 document.getElementById('search-box').addEventListener('input', () => {
   if (!document.getElementById('panel-tools').classList.contains('hidden')) {

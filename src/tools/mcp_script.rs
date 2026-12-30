@@ -1439,8 +1439,52 @@ def _post(path: str, body: dict, timeout: float = 600.0) -> dict:
             return {"ok": False, "error": f"HTTP {e.code}: {raw}"}
 
 
+_MISSING = object()
+
+
+def _format_log_value(val) -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, McpResult):
+        return val.text if val.ok else f"ERROR({val.tool}): {val.error or val.text}"
+    if isinstance(val, (dict, list, tuple)):
+        try:
+            return json.dumps(val, ensure_ascii=False, default=str)
+        except Exception:
+            return repr(val)
+    return str(val)
+
+
+def _unwrap_result_value(val):
+    if isinstance(val, McpResult):
+        return val.data if val.ok else {"ok": False, "tool": val.tool, "error": val.error, "text": val.text}
+    return val
+
+
+_SDK_HELP_TEXT = """LACA McpScript Python SDK (`mcp` / `laca`):
+  mcp.call(tool, args_dict=None, *, server=None, timeout_ms=None, raise_on_error=False, **kw) -> McpResult
+  mcp.call(server, tool, args_dict=None, *, timeout_ms=None, raise_on_error=False, **kw) -> McpResult
+  mcp.batch(calls, mode="parallel", *, server=None, max_concurrency=16) -> list[McpResult]
+  mcp.tools(query="list", max_results=50) -> McpToolsList (iterable + .tools/.servers/.instructions)
+  mcp.agent(prompt, *, description=None, subagent_type="general-purpose", cwd=None, max_turns=None, model=None, backend=None, success_criteria=None, raise_on_error=False) -> McpResult
+  mcp.log(*args, sep=" ", level=None, **kwargs) -> None   # variadic like print(), auto-JSONs dicts/lists
+  mcp.result(*args, **kwargs) -> None                     # sets structured script return payload
+  mcp.checkpoint(key, value=_MISSING) -> None | Any       # sets checkpoint (or reads if value omitted)
+  mcp.get_checkpoint(key, default=None) -> Any            # alias: mcp.getCheckpoint(...)
+  mcp.delete_checkpoint(key) -> bool                      # alias: mcp.deleteCheckpoint(...)
+  mcp.sleep(ms=0, *, seconds=None) -> None                # ms in milliseconds (or seconds=N)
+  McpResult fields: .ok, .tool, .text, .json, .data, .images[i].bytes()/.save(path), .raw, .error, .elapsed_ms
+"""
+
+
 class LacaClient:
+    """Zero-dependency LACA Code Mode bridge client pre-injected as `mcp` and `laca`."""
+
     args = ARGS
+
+    def help(self) -> str:
+        """Return a concise reference of all LacaClient SDK signatures and McpResult fields."""
+        return _SDK_HELP_TEXT
 
     def call(
         self,
@@ -1451,15 +1495,27 @@ class LacaClient:
         server=None,
         timeout_ms=None,
         raise_on_error: bool = False,
+        **extra_args,
     ) -> McpResult:
+        """Invoke any core laca tool, `builtin__*`, or downstream `mcp__<server>__<tool>`.
+
+        Forms:
+          mcp.call("Read", {"file_path": "src/main.rs"})
+          mcp.call("Read", file_path="src/main.rs")
+          mcp.call("chrome-devtools-mcp", "list_pages", {})
+          mcp.call("mcp__chrome-devtools-mcp__list_pages")
+        """
         if isinstance(args_or_tool, str):
             srv = tool_or_server
             tool_name = args_or_tool
-            call_args = arguments if isinstance(arguments, dict) else {}
+            call_args = dict(arguments) if isinstance(arguments, dict) else {}
         else:
             srv = server
             tool_name = tool_or_server
-            call_args = args_or_tool if isinstance(args_or_tool, dict) else {}
+            call_args = dict(args_or_tool) if isinstance(args_or_tool, dict) else {}
+
+        if extra_args:
+            call_args.update(extra_args)
 
         payload = {"tool": tool_name, "arguments": call_args}
         if srv:
@@ -1476,11 +1532,12 @@ class LacaClient:
     def batch(
         self,
         calls: list,
-        *,
         mode: str = "parallel",
+        *,
         server=None,
         max_concurrency: int = 16,
     ) -> list:
+        """Execute a batch of tool calls (`[(tool, args), (server, tool, args), or {tool, arguments, server?}]`)."""
         normalized = []
         for item in calls:
             if isinstance(item, (tuple, list)):
@@ -1512,7 +1569,8 @@ class LacaClient:
             raise McpCallError(raw.get("error") or "batch failed", raw)
         return [McpResult(r) for r in raw.get("results", [])]
 
-    def tools(self, query: str = "list", *, max_results: int = 50) -> McpToolsList:
+    def tools(self, query: str = "list", max_results: int = 50) -> McpToolsList:
+        """Discover downstream MCP tools and cached instructions (`McpToolsList` is iterable + `.tools`/`.servers`/`.instructions`)."""
         return McpToolsList(_post("/tools", {"query": query, "max_results": int(max_results)}))
 
     def agent(
@@ -1528,6 +1586,7 @@ class LacaClient:
         success_criteria=None,
         raise_on_error: bool = False,
     ) -> McpResult:
+        """Delegate a reactive or multi-step subtask to a local autonomous `Agent` (bounded by max_nesting_depth)."""
         a = {"action": "run", "prompt": prompt, "subagent_type": subagent_type}
         if description is not None:
             a["description"] = description
@@ -1543,17 +1602,59 @@ class LacaClient:
             a["success_criteria"] = success_criteria
         return self.call("Agent", a, raise_on_error=raise_on_error)
 
-    def log(self, message) -> None:
-        _post("/log", {"message": str(message)})
+    def log(self, *args, sep: str = " ", level=None, **kwargs) -> None:
+        """Emit a progress log line to the script output / Monitor stream.
 
-    def result(self, value) -> None:
+        Accepts variadic positional args like `print(*args)` plus optional `level=` and `**kwargs`:
+          mcp.log("Found pages:", len(pages))
+          mcp.log("step 2", status="ok", count=3)
+          mcp.log("Retrying", level="warn")
+        """
+        parts = [_format_log_value(a) for a in args]
+        if kwargs:
+            if not parts and "message" in kwargs:
+                parts.append(_format_log_value(kwargs.pop("message")))
+            for k, v in kwargs.items():
+                parts.append(f"{k}={_format_log_value(v)}")
+        msg = str(sep).join(parts)
+        if level is not None and str(level).strip():
+            msg = f"[{str(level).strip().upper()}] {msg}" if msg else f"[{str(level).strip().upper()}]"
+        _post("/log", {"message": msg})
+
+    def result(self, *args, **kwargs) -> None:
+        """Record the final structured return value of the script.
+
+        Forms:
+          mcp.result({"ok": True, "count": 3})
+          mcp.result(ok=True, count=3)
+          mcp.result("summary text")
+        """
+        if not args and kwargs:
+            value = {k: _unwrap_result_value(v) for k, v in kwargs.items()}
+        elif len(args) == 1 and not kwargs:
+            value = _unwrap_result_value(args[0])
+        elif kwargs:
+            value = {
+                "values": [_unwrap_result_value(a) for a in args],
+                **{k: _unwrap_result_value(v) for k, v in kwargs.items()},
+            }
+        elif len(args) > 1:
+            value = [_unwrap_result_value(a) for a in args]
+        else:
+            value = None
         _post("/result", {"value": value})
 
-    def checkpoint(self, key: str, value) -> None:
-        text = value if isinstance(value, str) else json.dumps(value)
+    def checkpoint(self, key: str, value=_MISSING):
+        """Save a persistent working-memory checkpoint (`mcp.checkpoint(key, value)`), or read it if `value` is omitted."""
+        if value is _MISSING:
+            return self.get_checkpoint(key)
+        unwrapped = _unwrap_result_value(value)
+        text = unwrapped if isinstance(unwrapped, str) else json.dumps(unwrapped, ensure_ascii=False, default=str)
         _post("/checkpoint", {"action": "set", "key": key, "value": text})
+        return None
 
     def get_checkpoint(self, key: str, default=None):
+        """Read a saved checkpoint value (JSON-decoded when valid) or `default` if absent."""
         resp = _post("/checkpoint", {"action": "get", "key": key})
         val = resp.get("value")
         if val is None:
@@ -1564,11 +1665,18 @@ class LacaClient:
             return val
 
     def delete_checkpoint(self, key: str) -> bool:
+        """Delete a saved checkpoint key and return whether it existed."""
         resp = _post("/checkpoint", {"action": "delete", "key": key})
         return bool(resp.get("deleted", False))
 
-    def sleep(self, ms: float) -> None:
-        time.sleep(max(0.0, float(ms) / 1000.0))
+    # CamelCase compatibility aliases matching the JavaScript SDK
+    getCheckpoint = get_checkpoint
+    deleteCheckpoint = delete_checkpoint
+
+    def sleep(self, ms: float = 0, *, seconds=None) -> None:
+        """Pause execution for `ms` milliseconds (or `seconds=N`)."""
+        total_secs = float(seconds) if seconds is not None else (float(ms) / 1000.0)
+        time.sleep(max(0.0, total_secs))
 
 
 mcp = LacaClient()
@@ -1584,6 +1692,7 @@ import pathlib
 import re
 import sys
 import time
+import traceback
 import laca_sdk
 
 user_script_path = sys.argv[1]
@@ -1606,7 +1715,13 @@ _ns = {
     "re": re,
     "time": time,
 }
-exec(compile(_source, "<McpScript>", "exec"), _ns)
+try:
+    exec(compile(_source, "<McpScript>", "exec"), _ns)
+except TypeError as _exc:
+    traceback.print_exc()
+    if "LacaClient" in str(_exc) or "McpResult" in str(_exc):
+        sys.stderr.write("\n--- LACA SDK Reference ---\n" + laca_sdk.mcp.help() + "\n")
+    sys.exit(1)
 "#;
 
 const JS_SDK_SOURCE: &str = r#"import fs from 'node:fs';
@@ -1766,16 +1881,47 @@ export const mcp = {
     return this.call('Agent', a, opts);
   },
 
-  async log(message) {
-    await post('/log', { message: String(message) });
+  help() {
+    return [
+      'LACA McpScript JS SDK (`mcp` / `laca`, top-level await supported):',
+      '  await mcp.call(tool, argsObj?, opts?) | await mcp.call(server, tool, argsObj?, opts?) -> McpResult',
+      '  await mcp.batch(calls, opts?) -> McpResult[]   // opts: { mode?: "parallel"|"sequential", server?, maxConcurrency? }',
+      '  await mcp.tools(query="list", maxResults=50) -> McpToolsList (iterable + .tools/.servers/.instructions)',
+      '  await mcp.agent(prompt, opts?) -> McpResult',
+      '  await mcp.log(...args)                         // variadic like console.log(), auto-JSONs objects',
+      '  await mcp.result(...args)                      // sets structured script return value',
+      '  await mcp.checkpoint(key, value?)              // sets checkpoint, or reads if value omitted',
+      '  await mcp.getCheckpoint(key, fallback=null)    // alias: mcp.get_checkpoint(...)',
+      '  await mcp.deleteCheckpoint(key)                // alias: mcp.delete_checkpoint(...)',
+      '  await mcp.sleep(ms)                            // milliseconds',
+      '  McpResult fields: .ok, .tool, .text, .json, .data, .images[i].bytes()/.save(path), .raw, .error, .elapsedMs',
+    ].join('\n');
   },
 
-  async result(value) {
+  async log(...args) {
+    const formatted = args.map((v) => {
+      if (typeof v === 'string') return v;
+      if (v instanceof McpResult) return v.toString();
+      if (v !== null && typeof v === 'object') {
+        try { return JSON.stringify(v); } catch { return String(v); }
+      }
+      return String(v);
+    }).join(' ');
+    await post('/log', { message: formatted });
+  },
+
+  async result(...args) {
+    const unwrap = (v) => (v instanceof McpResult ? (v.ok ? v.data : { ok: false, tool: v.tool, error: v.error, text: v.text }) : v);
+    const value = args.length === 0 ? null : (args.length === 1 ? unwrap(args[0]) : args.map(unwrap));
     await post('/result', { value });
   },
 
   async checkpoint(key, value) {
-    const text = typeof value === 'string' ? value : JSON.stringify(value);
+    if (value === undefined) {
+      return this.getCheckpoint(key);
+    }
+    const unwrapped = value instanceof McpResult ? value.data : value;
+    const text = typeof unwrapped === 'string' ? unwrapped : JSON.stringify(unwrapped);
     await post('/checkpoint', { action: 'set', key, value: text });
   },
 
@@ -1792,6 +1938,15 @@ export const mcp = {
   async deleteCheckpoint(key) {
     const resp = await post('/checkpoint', { action: 'delete', key });
     return Boolean(resp.deleted);
+  },
+
+  // Snake_case compatibility aliases matching the Python SDK
+  async get_checkpoint(key, fallback = null) {
+    return this.getCheckpoint(key, fallback);
+  },
+
+  async delete_checkpoint(key) {
+    return this.deleteCheckpoint(key);
   },
 
   async sleep(ms) {

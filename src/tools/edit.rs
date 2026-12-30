@@ -242,6 +242,7 @@ pub async fn execute(state: Arc<AppState>, session_id: &str, raw_args: Value) ->
         let tmp_path = pf.path.with_file_name(tmp_name);
         std::fs::write(&tmp_path, pf.final_content.as_bytes())?;
         std::fs::rename(&tmp_path, &pf.path)?;
+        state.lsp.notify_file_saved(&pf.path, &pf.final_content).await;
 
         let new_sha = hex::encode(Sha256::digest(pf.final_content.as_bytes()));
         let new_lines = pf.updated_norm.lines().count();

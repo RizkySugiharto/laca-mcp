@@ -92,12 +92,24 @@ Lists or searches discovered local `SKILL.md` packages (global + active launch d
 
 ### `laca tools`
 
-Inspect LACA's own MCP metadata, all 15 top-level tools, the 4 deferred `builtin__*` utilities, and cached/live downstream MCP tool schemas. Reuses the same `ToolsCatalog` helper as `GET /api/local/tools` on the loopback dashboard.
+Inspect LACA's own MCP metadata, all 16 top-level tools, the 5 deferred `builtin__*` utilities, and cached/live downstream MCP tool schemas. Reuses the same `ToolsCatalog` helper as `GET /api/local/tools` on the loopback dashboard.
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--server <NAME>` | *(all)* | Filter to `laca`, `builtin`, or a specific downstream MCP server name |
 | `--json` | `false` | Emit full JSON catalog including `input_schema`, annotations, and server `instructions` |
+
+### `laca agent <ACTION>`
+
+Enable or disable the `Agent` tool (`action="run"`) and control whether local agent CLI binaries (`agy`, `openclaude`, `claude`, `codex`, `gemini`, plus `agent.blocked_cli_binaries`) are allowed in `Agent` fallback and shell commands (`Bash`, `Monitor`, `Edit.verify_command`). Changes persist immediately to `config.toml`.
+
+| Action | Behavior |
+| :--- | :--- |
+| `status` | Prints current `agent.enabled`, `agent.allow_cli_backends`, and the full blocked CLI binary list |
+| `enable` / `on` | Sets `agent.enabled = true` |
+| `disable` / `off` | Sets `agent.enabled = false` (`status`/`stop`/`list` remain available for in-flight jobs) |
+| `allow-cli` | Sets `agent.allow_cli_backends = true` |
+| `block-cli` | Sets `agent.allow_cli_backends = false` (default) |
 
 ### `laca autostart <ACTION>`
 
@@ -185,6 +197,13 @@ extra_dirs = []
 instruction_char_budget = 3500
 
 [agent]
+# Enable Agent(action="run") across direct, Batch, McpBatch, and McpScript calls (default true)
+# When false, status/stop/list remain available for in-flight jobs and tools/list keeps 16 tools
+enabled = true
+# Allow local agent CLIs (agy, openclaude, claude, codex, gemini) in Agent fallback & Bash (default false)
+allow_cli_backends = false
+# Optional extra CLI binary base names blocked when allow_cli_backends = false
+blocked_cli_binaries = []
 # "auto" | "http" | "9router" | "agy" | "openclaude" | "claude" | "codex" | "gemini"
 default_backend = "auto"
 # Optional explicit OpenAI-compatible base URL (auto-probes 9Router :20128 & Ollama :11434 when unset)
@@ -243,6 +262,40 @@ auto_import_local_configs = true
 # args = ["-y", "some-mcp-server"]
 # env = { API_KEY = "..." }
 # disabled = false
+
+[lsp]
+# Enable the top-level LSP semantic code intelligence tool
+enabled = true
+# Auto-detect installed language servers on PATH (rust-analyzer, typescript-language-server/vtsls, basedpyright/pyright/pylsp, gopls, clangd, dart, lua-language-server, zls, jdtls)
+auto_detect = true
+# Load Claude-Code-compatible project `.lsp.json` overrides when present
+load_project_lsp_json = true
+# Initialize handshake timeout per language server in ms (default 30000)
+startup_timeout_ms = 30000
+# Per-operation request timeout in ms (default 30000, max 45000)
+request_timeout_ms = 30000
+# Shut down idle LSP servers after this many seconds (default 600 = 10m; 0 = never)
+idle_timeout_secs = 600
+# Maximum automatic crash-recovery restarts per (server, workspaceRoot)
+max_restarts = 3
+
+# Optional explicit/override LSP server entry:
+# [lsp.servers.my-ts]
+# command = "typescript-language-server"
+# args = ["--stdio"]
+# extension_to_language = { ".ts" = "typescript", ".tsx" = "typescriptreact" }
+
+[web_search]
+# Provider: "auto" (uses configured API/SearXNG if set, else keyless DuckDuckGo), "duckduckgo", "searxng", "brave", "tavily", or "serper"
+provider = "auto"
+# Optional API key or $ENV_VAR indirection for brave/tavily/serper
+# api_key = "$BRAVE_API_KEY"
+# Optional self-hosted SearXNG base URL
+# searxng_url = "http://127.0.0.1:8080"
+# Fall back to local headless Chrome when keyless HTTP search is rate-limited (stops cleanly on CAPTCHA)
+chrome_fallback = true
+timeout_secs = 20
+max_results = 8
 
 [update]
 # Non-blocking periodic update check against GitHub Releases while `laca start` runs (uses If-None-Match ETag)

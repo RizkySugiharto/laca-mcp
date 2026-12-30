@@ -87,6 +87,15 @@ const DEFERRED_BUILTINS: &[DeferredBuiltin] = &[
         idempotent: true,
         open_world: true,
     },
+    DeferredBuiltin {
+        name: "builtin__web_search",
+        description: "Search the web and return structured titles, URLs, snippets, and markdown sources. Supports domain allow/block lists, time ranges, keyless DuckDuckGo default (+ optional Chrome fallback), and configurable SearXNG/Brave/Tavily/Serper providers.",
+        schema_hint: "{ \"query\": string, \"max_results\"?: integer, \"allowed_domains\"?: string[], \"blocked_domains\"?: string[], \"time_range\"?: \"day\"|\"week\"|\"month\"|\"year\" }",
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: true,
+    },
 ];
 
 /// Returns full JSON tool definitions for all deferred `builtin__*` utilities behind `ToolSearch`.
@@ -149,6 +158,40 @@ pub fn deferred_builtin_definitions(trust_annotations: bool) -> Vec<Value> {
                         }
                     },
                     "required": ["url"],
+                    "additionalProperties": false
+                }),
+                "builtin__web_search" => json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "minLength": 2,
+                            "description": "Search query string (at least 2 characters)."
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 20,
+                            "default": 8,
+                            "description": "Maximum number of search results to return (default 8, max 20)."
+                        },
+                        "allowed_domains": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Only include results from these domains (matches subdomains too)."
+                        },
+                        "blocked_domains": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Exclude results from these domains (matches subdomains too)."
+                        },
+                        "time_range": {
+                            "type": "string",
+                            "enum": ["day", "week", "month", "year"],
+                            "description": "Optional recency filter."
+                        }
+                    },
+                    "required": ["query"],
                     "additionalProperties": false
                 }),
                 _ => json!({ "type": "object", "properties": {}, "additionalProperties": false }),
@@ -702,6 +745,7 @@ pub(crate) async fn invoke_deferred_builtin(
                 max_chars.min(20_000),
             ))
         }
+        "builtin__web_search" => crate::tools::web_search::execute(&state, args).await,
         other => bail!("unknown deferred built-in '{other}'"),
     }
 }
