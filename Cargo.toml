@@ -38,7 +38,7 @@ grep-searcher = "0.1"
 hex = "0.4"
 ignore = "0.4"
 open = "5"
-parking_lot = "0.12"
+parking_lot = "0.13"
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
