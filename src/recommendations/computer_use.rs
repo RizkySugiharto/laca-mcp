@@ -137,7 +137,11 @@ impl RecommendedMcp for ComputerUseMcp {
         }
     }
 
-    fn post_install_notes(&self, env: &PlatformEnv) -> Vec<String> {
+    fn post_install_notes(
+        &self,
+        env: &PlatformEnv,
+        _spec: &DownstreamServerSpec,
+    ) -> Vec<String> {
         let mut notes = Vec::new();
         match env.os {
             TargetOs::MacOs => {

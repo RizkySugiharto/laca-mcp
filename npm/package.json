@@ -1,6 +1,6 @@
 {
   "name": "laca-mcp",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Zero-Rust-install thin launcher for LACA (Local Agentic Coding Assistant MCP in Rust) — connect Gemini Web to your computer with OAuth 2.1, Tailscale Funnel, and 15 batched & Code Mode coding tools.",
   "type": "module",
   "bin": {

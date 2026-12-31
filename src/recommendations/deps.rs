@@ -74,6 +74,8 @@ pub enum DependencySpec {
     NodeRuntime { min_major: u32 },
     /// Requires `python3`/`python` (at least `min_major.min_minor`) on `PATH`.
     PythonRuntime { min_major: u32, min_minor: u32 },
+    /// Requires a local Google Chrome / Chromium installation (GUI install path or `PATH`).
+    ChromeBrowser,
     /// Requires a native OS binary on `PATH`, with package names per supported OS package manager.
     SystemBinary {
         bin_name: &'static str,
@@ -95,6 +97,7 @@ impl DependencySpec {
         match self {
             DependencySpec::NodeRuntime { .. } => "node-runtime".to_string(),
             DependencySpec::PythonRuntime { .. } => "python-runtime".to_string(),
+            DependencySpec::ChromeBrowser => "chrome-browser".to_string(),
             DependencySpec::SystemBinary { bin_name, .. } => format!("bin:{bin_name}"),
         }
     }
@@ -106,6 +109,7 @@ impl DependencySpec {
                 min_major,
                 min_minor,
             } => format!("Python >= {min_major}.{min_minor}"),
+            DependencySpec::ChromeBrowser => "Google Chrome / Chromium browser".to_string(),
             DependencySpec::SystemBinary {
                 bin_name, label, ..
             } => format!("{bin_name} ({label})"),
@@ -123,6 +127,10 @@ impl DependencySpec {
             } => format!(
                 "Install Python {min_major}.{min_minor}+ from https://www.python.org/downloads/ and restart your terminal."
             ),
+            DependencySpec::ChromeBrowser => {
+                "Install Google Chrome from https://www.google.com/chrome/ (Chrome 144+ recommended for --autoConnect)."
+                    .to_string()
+            }
             DependencySpec::SystemBinary { manual_hint, .. } => (*manual_hint).to_string(),
         }
     }
@@ -409,6 +417,121 @@ pub fn find_in_path(bin: &str) -> Option<PathBuf> {
     find_in_dirs(bin, &dirs, &exts)
 }
 
+/// Pure, testable Chrome/Chromium locator checking explicit install paths first, then `PATH` directories.
+pub fn find_chrome_browser_in(
+    os: TargetOs,
+    path_dirs: &[PathBuf],
+    pathext_exts: &[String],
+    candidate_files: &[PathBuf],
+) -> Option<PathBuf> {
+    for cand in candidate_files {
+        if cand.is_file() {
+            return Some(cand.clone());
+        }
+    }
+    let path_bins: &[&str] = match os {
+        TargetOs::Windows => &["chrome", "google-chrome"],
+        TargetOs::MacOs => &["google-chrome", "chromium"],
+        TargetOs::Linux => &[
+            "google-chrome",
+            "google-chrome-stable",
+            "google-chrome-beta",
+            "google-chrome-unstable",
+            "chromium",
+            "chromium-browser",
+        ],
+    };
+    for bin in path_bins {
+        if let Some(found) = find_in_dirs(bin, path_dirs, pathext_exts) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Locate an installed Google Chrome (Stable/Beta/Dev/Canary) or Chromium binary on this host.
+pub fn find_chrome_browser(os: TargetOs) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    match os {
+        TargetOs::Windows => {
+            let mut roots: Vec<PathBuf> = Vec::new();
+            for var in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+                if let Some(val) = std::env::var_os(var)
+                    && !val.is_empty()
+                {
+                    let p = PathBuf::from(val);
+                    if !roots.iter().any(|r| r == &p) {
+                        roots.push(p);
+                    }
+                }
+            }
+            for fallback in [r"C:\Program Files", r"C:\Program Files (x86)"] {
+                let p = PathBuf::from(fallback);
+                if !roots.iter().any(|r| r == &p) {
+                    roots.push(p);
+                }
+            }
+            let rels = [
+                r"Google\Chrome\Application\chrome.exe",
+                r"Google\Chrome Beta\Application\chrome.exe",
+                r"Google\Chrome Dev\Application\chrome.exe",
+                r"Google\Chrome SxS\Application\chrome.exe",
+            ];
+            for root in roots {
+                for rel in rels {
+                    candidates.push(root.join(rel));
+                }
+            }
+        }
+        TargetOs::MacOs => {
+            let mut app_roots = vec![PathBuf::from("/Applications")];
+            if let Some(home) = std::env::var_os("HOME") {
+                app_roots.push(PathBuf::from(home).join("Applications"));
+            }
+            let rels = [
+                "Google Chrome.app/Contents/MacOS/Google Chrome",
+                "Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
+                "Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev",
+                "Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+            ];
+            for root in app_roots {
+                for rel in rels {
+                    candidates.push(root.join(rel));
+                }
+            }
+        }
+        TargetOs::Linux => {
+            for p in [
+                "/usr/bin/google-chrome",
+                "/usr/bin/google-chrome-stable",
+                "/usr/bin/google-chrome-beta",
+                "/usr/bin/google-chrome-unstable",
+                "/usr/bin/chromium",
+                "/usr/bin/chromium-browser",
+                "/snap/bin/chromium",
+            ] {
+                candidates.push(PathBuf::from(p));
+            }
+        }
+    }
+
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    let pathext_exts: Vec<String> = if os == TargetOs::Windows {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+            .split(';')
+            .filter(|e| !e.trim().is_empty())
+            .map(|e| e.trim().to_ascii_lowercase())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    find_chrome_browser_in(os, &path_dirs, &pathext_exts, &candidates)
+}
+
 pub fn check_dependency(spec: &DependencySpec) -> DependencyCheckResult {
     match spec {
         DependencySpec::NodeRuntime { min_major } => {
@@ -464,6 +587,14 @@ pub fn check_dependency(spec: &DependencySpec) -> DependencyCheckResult {
                 reason: format!(
                     "working `python3`/`python` >= {min_major}.{min_minor} not found on PATH"
                 ),
+            },
+        },
+        DependencySpec::ChromeBrowser => match find_chrome_browser(PlatformEnv::detect().os) {
+            Some(path) => DependencyCheckResult::Satisfied {
+                detail: path.display().to_string(),
+            },
+            None => DependencyCheckResult::Missing {
+                reason: "Google Chrome / Chromium was not found on this machine".to_string(),
             },
         },
         DependencySpec::SystemBinary { bin_name, .. } => match find_in_path(bin_name) {
@@ -613,6 +744,61 @@ pub fn plan_install_command(
                         "--noconfirm".into(),
                         "--needed".into(),
                         "python".into(),
+                    ],
+                    pm.name(),
+                )),
+            }
+        }
+        DependencySpec::ChromeBrowser => {
+            let pm = available_pms.first()?;
+            match pm {
+                PackageManager::Winget => Some(InstallCommand {
+                    program: "winget".to_string(),
+                    args: vec![
+                        "install".into(),
+                        "--id".into(),
+                        "Google.Chrome".into(),
+                        "-e".into(),
+                        "--accept-package-agreements".into(),
+                        "--accept-source-agreements".into(),
+                    ],
+                    package_manager: pm.name(),
+                }),
+                PackageManager::Choco => Some(InstallCommand {
+                    program: "choco".to_string(),
+                    args: vec!["install".into(), "googlechrome".into(), "-y".into()],
+                    package_manager: pm.name(),
+                }),
+                PackageManager::Scoop => Some(InstallCommand {
+                    program: "scoop".to_string(),
+                    args: vec!["install".into(), "googlechrome".into()],
+                    package_manager: pm.name(),
+                }),
+                PackageManager::Brew => Some(InstallCommand {
+                    program: "brew".to_string(),
+                    args: vec!["install".into(), "--cask".into(), "google-chrome".into()],
+                    package_manager: pm.name(),
+                }),
+                PackageManager::Apt => Some(wrap_sudo(
+                    use_sudo,
+                    "apt-get",
+                    vec!["install".into(), "-y".into(), "chromium".into()],
+                    pm.name(),
+                )),
+                PackageManager::Dnf => Some(wrap_sudo(
+                    use_sudo,
+                    "dnf",
+                    vec!["install".into(), "-y".into(), "chromium".into()],
+                    pm.name(),
+                )),
+                PackageManager::Pacman => Some(wrap_sudo(
+                    use_sudo,
+                    "pacman",
+                    vec![
+                        "-S".into(),
+                        "--noconfirm".into(),
+                        "--needed".into(),
+                        "chromium".into(),
                     ],
                     pm.name(),
                 )),

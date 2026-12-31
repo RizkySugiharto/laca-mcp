@@ -1,3 +1,4 @@
+pub mod chrome_devtools;
 pub mod computer_use;
 pub mod deps;
 
@@ -40,15 +41,32 @@ pub trait RecommendedMcp: Send + Sync {
     /// Downstream MCP server configuration written to `[downstream_mcp.servers.<id>]`.
     fn server_spec(&self) -> DownstreamServerSpec;
 
-    /// Optional OS-specific post-install tips (e.g. macOS Accessibility / Screen Recording permissions).
-    fn post_install_notes(&self, _env: &PlatformEnv) -> Vec<String> {
+    /// Optionally prompt the user for plugin-specific configuration (or preserve existing
+    /// settings on re-run) before writing `[downstream_mcp.servers.<id>]`.
+    fn configure_server_spec(
+        &self,
+        _existing: Option<&DownstreamServerSpec>,
+        _interactive: bool,
+    ) -> Result<DownstreamServerSpec> {
+        Ok(self.server_spec())
+    }
+
+    /// Optional OS-specific or mode-specific post-install tips.
+    fn post_install_notes(
+        &self,
+        _env: &PlatformEnv,
+        _spec: &DownstreamServerSpec,
+    ) -> Vec<String> {
         Vec::new()
     }
 }
 
 /// Central plug-and-play registry of built-in recommended MCP servers.
 pub fn builtin_recommendations() -> Vec<Box<dyn RecommendedMcp>> {
-    vec![Box::new(computer_use::ComputerUseMcp)]
+    vec![
+        Box::new(computer_use::ComputerUseMcp),
+        Box::new(chrome_devtools::ChromeDevToolsMcp),
+    ]
 }
 
 pub fn find_recommendation(id: &str) -> Option<Box<dyn RecommendedMcp>> {
@@ -187,7 +205,7 @@ pub async fn ensure_script_runtimes_for_setup(
         match spec {
             DependencySpec::NodeRuntime { .. } => outcome.node_ok = satisfied,
             DependencySpec::PythonRuntime { .. } => outcome.python_ok = satisfied,
-            DependencySpec::SystemBinary { .. } => {}
+            DependencySpec::ChromeBrowser | DependencySpec::SystemBinary { .. } => {}
         }
     }
 
@@ -398,6 +416,7 @@ pub async fn run_recommendations_flow(
     }
 
     let mut dep_satisfied: HashMap<String, bool> = HashMap::new();
+    let mut declined_before_install: HashSet<&'static str> = HashSet::new();
     let theme = crate::cli_prompt_theme();
 
     for key in &dep_order {
@@ -414,10 +433,11 @@ pub async fn run_recommendations_flow(
                 dep_satisfied.insert(key.clone(), true);
             }
             DependencyCheckResult::Missing { reason } => {
-                let req_by = dep_requirers
+                let req_ids: Vec<&'static str> = dep_requirers
                     .get(key)
-                    .map(|v| v.join(", "))
+                    .cloned()
                     .unwrap_or_default();
+                let req_by = req_ids.join(", ");
                 println!(
                     "\n  {} Missing prerequisite for [{}]: {} - {}",
                     style("!").yellow().bold(),
@@ -425,6 +445,26 @@ pub async fn run_recommendations_flow(
                     style(spec.display_label()).bold(),
                     reason
                 );
+
+                // When Chrome is not installed yet, confirm the user still wants to install the
+                // dependent MCP server(s) BEFORE offering to install Chrome.
+                if matches!(spec, DependencySpec::ChromeBrowser) && opts.interactive && !opts.auto_yes
+                {
+                    let continue_without_chrome = Confirm::with_theme(&theme)
+                        .with_prompt(format!(
+                            "Google Chrome / Chromium is not installed yet. Still want to install [{}]?",
+                            req_by
+                        ))
+                        .default(false)
+                        .interact()?;
+                    if !continue_without_chrome {
+                        for rec_id in req_ids {
+                            declined_before_install.insert(rec_id);
+                        }
+                        dep_satisfied.insert(key.clone(), false);
+                        continue;
+                    }
+                }
 
                 if let Some(cmd) = plan_install_command_for_host(spec, env.os) {
                     println!(
@@ -499,6 +539,16 @@ pub async fn run_recommendations_flow(
 
     // 3. Apply each selected recommendation to config.toml and optionally pre-cache npm packages.
     for rec in &selected_recs {
+        if declined_before_install.contains(rec.id()) {
+            println!(
+                "  {} Skipped '{}' (Google Chrome / Chromium not installed).",
+                style("-").dim(),
+                rec.id()
+            );
+            outcome.skipped.push(rec.id().to_string());
+            continue;
+        }
+
         let missing_for_rec: Vec<String> = rec
             .dependencies(&env)
             .iter()
@@ -538,9 +588,13 @@ pub async fn run_recommendations_flow(
             continue;
         }
 
+        let existing_spec = cfg.downstream_mcp.servers.get(rec.id()).cloned();
+        let configured_spec =
+            rec.configure_server_spec(existing_spec.as_ref(), opts.interactive && !opts.auto_yes)?;
+
         cfg.downstream_mcp
             .servers
-            .insert(rec.id().to_string(), rec.server_spec());
+            .insert(rec.id().to_string(), configured_spec.clone());
         outcome.added_or_updated.push(rec.id().to_string());
         outcome.changed = true;
         println!(
@@ -596,7 +650,7 @@ pub async fn run_recommendations_flow(
             }
         }
 
-        for note in rec.post_install_notes(&env) {
+        for note in rec.post_install_notes(&env, &configured_spec) {
             println!("    {} {}", style("Note:").cyan().bold(), note);
         }
     }
@@ -659,10 +713,16 @@ mod tests {
             linux_session: LinuxSession::Unknown,
         });
         assert_eq!(mac_deps.len(), 1);
-        assert!(!rec.post_install_notes(&PlatformEnv {
-            os: TargetOs::MacOs,
-            linux_session: LinuxSession::Unknown,
-        }).is_empty());
+        assert!(
+            !rec.post_install_notes(
+                &PlatformEnv {
+                    os: TargetOs::MacOs,
+                    linux_session: LinuxSession::Unknown,
+                },
+                &rec.server_spec()
+            )
+            .is_empty()
+        );
 
         let x11_deps = rec.dependencies(&PlatformEnv {
             os: TargetOs::Linux,
@@ -753,12 +813,222 @@ mod tests {
     fn resolve_requested_ids_supports_all_csv_and_rejects_unknown() {
         let catalog = builtin_recommendations();
         let all = resolve_requested_ids(&["all".into()], &catalog).unwrap();
-        assert_eq!(all, vec!["computer-use"]);
+        assert_eq!(all, vec!["computer-use", "chrome-devtools-mcp"]);
 
         let csv = resolve_requested_ids(&["computer-use,computer-use".into()], &catalog).unwrap();
         assert_eq!(csv, vec!["computer-use"]);
 
+        let both = resolve_requested_ids(
+            &["computer-use,chrome-devtools-mcp".into()],
+            &catalog,
+        )
+        .unwrap();
+        assert_eq!(both, vec!["computer-use", "chrome-devtools-mcp"]);
+
         let err = resolve_requested_ids(&["does-not-exist".into()], &catalog).unwrap_err();
         assert!(err.to_string().contains("computer-use"));
+        assert!(err.to_string().contains("chrome-devtools-mcp"));
+    }
+
+    #[test]
+    fn registry_contains_chrome_devtools_mcp() {
+        let rec = find_recommendation("chrome-devtools-mcp")
+            .expect("chrome-devtools-mcp should be registered");
+        assert_eq!(rec.id(), "chrome-devtools-mcp");
+        assert_eq!(
+            rec.repo_url(),
+            "https://github.com/ChromeDevTools/chrome-devtools-mcp"
+        );
+        assert_eq!(rec.npm_warmup_package(), Some("chrome-devtools-mcp@latest"));
+        let spec = rec.server_spec();
+        assert_eq!(spec.command.as_deref(), Some("npx"));
+        assert_eq!(
+            spec.args,
+            vec![
+                "-y",
+                "chrome-devtools-mcp@latest",
+                "--autoConnect",
+                "--no-usage-statistics"
+            ]
+        );
+        assert_eq!(spec.init_timeout_ms, Some(180_000));
+        assert_eq!(spec.prewarm, Some(true));
+        assert!(!spec.disabled);
+
+        let deps = rec.dependencies(&PlatformEnv {
+            os: TargetOs::Windows,
+            linux_session: LinuxSession::Unknown,
+        });
+        assert_eq!(
+            deps,
+            vec![
+                DependencySpec::NodeRuntime { min_major: 20 },
+                DependencySpec::ChromeBrowser,
+            ]
+        );
+    }
+
+    #[test]
+    fn chrome_devtools_mode_detection_and_flag_preservation() {
+        use chrome_devtools::{
+            ChromeConnectionMode, build_chrome_devtools_spec, detect_existing_mode,
+        };
+
+        assert_eq!(detect_existing_mode(None), ChromeConnectionMode::AutoConnect);
+
+        let mut existing = DownstreamServerSpec {
+            command: Some("npx".to_string()),
+            args: vec![
+                "-y".to_string(),
+                "chrome-devtools-mcp@latest".to_string(),
+                "--autoConnect".to_string(),
+                "--categoryExtensions".to_string(),
+                "--viewport=1280x720".to_string(),
+            ],
+            ..Default::default()
+        };
+        existing
+            .env
+            .insert("CUSTOM_FLAG".to_string(), "1".to_string());
+        assert_eq!(
+            detect_existing_mode(Some(&existing)),
+            ChromeConnectionMode::AutoConnect
+        );
+
+        // Switching to Headless drops --autoConnect and preserves custom flags + env.
+        let headless = build_chrome_devtools_spec(ChromeConnectionMode::Headless, Some(&existing));
+        assert_eq!(
+            headless.args,
+            vec![
+                "-y",
+                "chrome-devtools-mcp@latest",
+                "--headless",
+                "--no-usage-statistics",
+                "--categoryExtensions",
+                "--viewport=1280x720",
+            ]
+        );
+        assert_eq!(headless.env.get("CUSTOM_FLAG").map(String::as_str), Some("1"));
+        assert_eq!(
+            detect_existing_mode(Some(&headless)),
+            ChromeConnectionMode::Headless
+        );
+
+        // Switching to Managed drops --headless and preserves custom flags.
+        let managed = build_chrome_devtools_spec(ChromeConnectionMode::Managed, Some(&headless));
+        assert_eq!(
+            managed.args,
+            vec![
+                "-y",
+                "chrome-devtools-mcp@latest",
+                "--no-usage-statistics",
+                "--categoryExtensions",
+                "--viewport=1280x720",
+            ]
+        );
+        assert_eq!(
+            detect_existing_mode(Some(&managed)),
+            ChromeConnectionMode::Managed
+        );
+
+        // Explicit --usage-statistics prevents re-adding --no-usage-statistics.
+        let stats_spec = DownstreamServerSpec {
+            command: Some("npx".to_string()),
+            args: vec![
+                "-y".to_string(),
+                "chrome-devtools-mcp@latest".to_string(),
+                "--usage-statistics".to_string(),
+            ],
+            ..Default::default()
+        };
+        let rebuilt = build_chrome_devtools_spec(ChromeConnectionMode::AutoConnect, Some(&stats_spec));
+        assert!(!rebuilt.args.contains(&"--no-usage-statistics".to_string()));
+        assert!(rebuilt.args.contains(&"--usage-statistics".to_string()));
+    }
+
+    #[test]
+    fn chrome_devtools_post_install_notes_match_mode() {
+        use chrome_devtools::{ChromeConnectionMode, build_chrome_devtools_spec};
+
+        let rec = find_recommendation("chrome-devtools-mcp").unwrap();
+        let env = PlatformEnv {
+            os: TargetOs::Windows,
+            linux_session: LinuxSession::Unknown,
+        };
+
+        let auto_notes = rec.post_install_notes(
+            &env,
+            &build_chrome_devtools_spec(ChromeConnectionMode::AutoConnect, None),
+        );
+        assert!(auto_notes.iter().any(|n| n.contains("chrome://inspect/#remote-debugging")));
+
+        let managed_notes = rec.post_install_notes(
+            &env,
+            &build_chrome_devtools_spec(ChromeConnectionMode::Managed, None),
+        );
+        assert!(managed_notes.iter().any(|n| n.contains("separate Chrome window")));
+
+        let headless_notes = rec.post_install_notes(
+            &env,
+            &build_chrome_devtools_spec(ChromeConnectionMode::Headless, None),
+        );
+        assert!(headless_notes.iter().any(|n| n.contains("background")));
+    }
+
+    #[test]
+    fn chrome_browser_detection_and_install_planner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let win_chrome = tmp.path().join("chrome.exe");
+        std::fs::write(&win_chrome, b"fake").unwrap();
+
+        let found_explicit = deps::find_chrome_browser_in(
+            TargetOs::Windows,
+            &[],
+            &[".exe".to_string()],
+            std::slice::from_ref(&win_chrome),
+        );
+        assert_eq!(found_explicit, Some(win_chrome.clone()));
+
+        let found_path = deps::find_chrome_browser_in(
+            TargetOs::Windows,
+            &[tmp.path().to_path_buf()],
+            &[".exe".to_string()],
+            &[],
+        );
+        assert_eq!(found_path, Some(win_chrome));
+
+        let linux_dir = tempfile::tempdir().unwrap();
+        let linux_chromium = linux_dir.path().join("chromium-browser");
+        std::fs::write(&linux_chromium, "#!/bin/sh\n").unwrap();
+        let found_linux = deps::find_chrome_browser_in(
+            TargetOs::Linux,
+            &[linux_dir.path().to_path_buf()],
+            &[],
+            &[],
+        );
+        assert_eq!(found_linux, Some(linux_chromium));
+
+        let missing = deps::find_chrome_browser_in(TargetOs::MacOs, &[], &[], &[]);
+        assert!(missing.is_none());
+
+        let chrome = DependencySpec::ChromeBrowser;
+        let win_cmd = plan_install_command(&chrome, &[PackageManager::Winget], false)
+            .expect("winget chrome");
+        assert_eq!(win_cmd.program, "winget");
+        assert!(win_cmd.args.contains(&"Google.Chrome".to_string()));
+
+        let mac_cmd = plan_install_command(&chrome, &[PackageManager::Brew], false)
+            .expect("brew chrome");
+        assert_eq!(mac_cmd.display(), "brew install --cask google-chrome");
+
+        let apt_cmd = plan_install_command(&chrome, &[PackageManager::Apt], false)
+            .expect("apt chromium");
+        assert_eq!(apt_cmd.program, "apt-get");
+        assert!(apt_cmd.args.contains(&"chromium".to_string()));
+
+        let pacman_cmd = plan_install_command(&chrome, &[PackageManager::Pacman], false)
+            .expect("pacman chromium");
+        assert_eq!(pacman_cmd.program, "pacman");
+        assert!(pacman_cmd.args.contains(&"chromium".to_string()));
     }
 }

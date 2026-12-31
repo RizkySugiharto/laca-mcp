@@ -44,7 +44,7 @@ Every change must preserve these invariants (canonical list in [CONTEXT.md](CONT
 | Path | Responsibility | Scoped Guide |
 | :--- | :--- | :--- |
 | `src/main.rs`, `src/config.rs`, `src/autostart.rs`, `src/update.rs`, `src/uninstall.rs` | CLI parsing, 5-step arrow-key `laca setup` (including Node >= 20 & Python >= 3.10 check/install), `laca recommend`, `laca agent`, TOML config, OS autostart, `laca update` self-updater, `laca uninstall` | Root `AGENTS.md` |
-| `src/recommendations/` | Plug-and-play `RecommendedMcp` catalog (`computer-use` etc.), OS/session prerequisite probe (`NodeRuntime`, `PythonRuntime`, `SystemBinary`), confirmed package-manager auto-installer, npm `_npx` pre-cacher | [src/recommendations/AGENTS.md](src/recommendations/AGENTS.md) |
+| `src/recommendations/` | Plug-and-play `RecommendedMcp` catalog (`computer-use`, `chrome-devtools-mcp`), OS/session prerequisite probe (`NodeRuntime`, `PythonRuntime`, `ChromeBrowser`, `SystemBinary`), confirmed package-manager auto-installer, interactive per-plugin configuration, npm `_npx` pre-cacher | [src/recommendations/AGENTS.md](src/recommendations/AGENTS.md) |
 | `src/mcp/` | Streamable HTTP, stdio loop, instructions builder, `DownstreamMcpHub` | [docs/protocols-oauth-mcp.md](docs/protocols-oauth-mcp.md) |
 | `src/oauth.rs` | OAuth 2.1 + PKCE (`S256`) + RFC 7591 DCR + PIN consent + persistence | [docs/protocols-oauth-mcp.md](docs/protocols-oauth-mcp.md) |
 | `src/tunnel/` | Tailscale Funnel state machine + sleep/wake watchdog + Cloudflared HTTP/2 | [docs/tunneling.md](docs/tunneling.md) |

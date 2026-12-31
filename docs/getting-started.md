@@ -68,8 +68,8 @@ The wizard uses **arrow keys (`↑` / `↓`), `Space`, and `Enter`** (or `Esc` t
    - Checks whether supported minimal versions of Node.js (`>= 20`) and Python (`>= 3.10`) exist on `PATH` for `McpScript` Code Mode and Node-based downstream MCPs.
    - If either runtime is missing, shows the exact OS package-manager command (`winget`/`choco`/`scoop`/`brew`/`apt-get`/`dnf`/`pacman`) and prompts for confirmation before installing (auto-approved with `-y`).
 4. **Select recommended MCP servers** *(optional MultiSelect: `↑`/`↓` move, `Space` select, `Enter` submit, `Esc` skip)*
-   - Offers curated downstream MCP plugins (including `computer-use` from `https://github.com/zavora-ai/computer-use-mcp` for desktop GUI automation, screenshots, OCR, and input control).
-   - Checks OS and session prerequisites (such as Node.js >= 20 and Linux X11/Wayland tools), prompts for confirmation before running package-manager installs, optionally pre-caches the npm package for fast startup, and saves selections under `[downstream_mcp.servers.<id>]` in `config.toml`.
+   - Offers curated downstream MCP plugins, including `computer-use` (`https://github.com/zavora-ai/computer-use-mcp` for desktop GUI automation, screenshots, OCR, and input control) and `chrome-devtools-mcp` (`https://github.com/ChromeDevTools/chrome-devtools-mcp` for controlling and inspecting Google Chrome tabs, DOM, console, network, and screenshots).
+   - Checks OS and session prerequisites (Node.js >= 20, Google Chrome / Chromium for `chrome-devtools-mcp`, and Linux X11/Wayland tools for `computer-use`), confirms before installing missing browsers or packages, lets you choose Chrome connection mode (`--autoConnect`, managed window, or `--headless`), optionally pre-caches npm packages for fast startup, and saves selections under `[downstream_mcp.servers.<id>]` in `config.toml`.
    - Revisit recommendations anytime with `laca recommend` (or `laca recommend --list`).
 5. **Start server & tunnel now?**
    - `Yes` *(Recommended)* — starts the HTTP server, opens the loopback dashboard at `http://127.0.0.1:3789/`, and launches the selected tunnel.
@@ -77,7 +77,7 @@ The wizard uses **arrow keys (`↑` / `↓`), `Space`, and `Enter`** (or `Esc` t
 
 > **Non-interactive / scripted setup**:
 > ```sh
-> laca setup --non-interactive --tunnel tailscale --recommend computer-use --yes --no-start
+> laca setup --non-interactive --tunnel tailscale --recommend computer-use,chrome-devtools-mcp --yes --no-start
 > ```
 > Omit `--recommend` to skip optional MCP servers, or add `--trust-annotations` to relax Gemini Web confirmations.
 
@@ -119,7 +119,7 @@ Expected response:
 {
   "status": "ok",
   "name": "laca-local-coding",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "protocol": "2025-11-25",
   "tunnel_state": "running",
   "skills": 269

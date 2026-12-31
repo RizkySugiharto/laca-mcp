@@ -43,7 +43,7 @@ Runs the interactive 5-step arrow-key (`↑`/`↓`, `Space`, `Enter`) setup wiza
 | `--non-interactive` | `false` | Skip interactive menus and apply CLI flags/defaults |
 | `--tunnel <PROVIDER>` | `tailscale` | Tunnel provider (`tailscale`, `cloudflared`, `none`) used in non-interactive mode |
 | `--trust-annotations` | `false` | Set `security.trust_annotations = true` in non-interactive mode |
-| `--recommend <ID>` | *(none)* | Recommended MCP server ID(s) to install (repeatable or comma-separated; accepts `all`, e.g. `computer-use`) |
+| `--recommend <ID>` | *(none)* | Recommended MCP server ID(s) to install (repeatable or comma-separated; accepts `all`, e.g. `computer-use,chrome-devtools-mcp`) |
 | `-y, --yes` | `false` | Auto-confirm missing dependency installation and npm package pre-caching |
 | `--no-start` | `false` | Save `config.toml` and exit without starting the HTTP server or tunnel |
 
